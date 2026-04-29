@@ -1,0 +1,61 @@
+# Podman-compose for LIBERO evaluation.
+#
+# Prerequisites:
+#   1. Initialize the LIBERO submodule:
+#        git submodule update --init --recursive
+#
+#   2. Configure CDI for GPU passthrough (one-time):
+#        sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+#
+# Run:
+#   SERVER_ARGS="--env LIBERO" podman compose -f scripts/podman/libero-compose.yml up --build
+#
+# Custom checkpoint + task suite example:
+#   export SERVER_ARGS="--env LIBERO policy:checkpoint --policy.config pi05_libero --policy.dir ./my_checkpoint"
+#   export CLIENT_ARGS="--args.task-suite-name libero_10"
+#   podman compose -f scripts/podman/libero-compose.yml up --build
+
+services:
+  openpi_server:
+    image: openpi_server
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    init: true
+    tty: true
+    network_mode: host
+    volumes:
+      - $PWD:/app
+      - ${OPENPI_DATA_HOME:-~/.cache/openpi}:/openpi_assets
+    environment:
+      - SERVER_ARGS
+      - OPENPI_DATA_HOME=/openpi_assets
+      - IS_DOCKER=true
+    # CDI GPU passthrough — requires: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+    devices:
+      - nvidia.com/gpu=all
+
+  runtime:
+    image: libero
+    depends_on:
+      - openpi_server
+    build:
+      context: ../..
+      dockerfile: examples/libero/Dockerfile
+    init: true
+    tty: true
+    network_mode: host
+    # label=disable avoids SELinux denials on volume mounts (Fedora/RHEL hosts).
+    security_opt:
+      - label=disable
+    volumes:
+      - $PWD:/app
+      - ../../data:/data
+    environment:
+      - CLIENT_ARGS
+      - MUJOCO_GL=egl
+      - MUJOCO_EGL_DEVICE_ID=0
+      - PYOPENGL_PLATFORM=egl
+    # CDI GPU passthrough — required for MuJoCo EGL rendering.
+    devices:
+      - nvidia.com/gpu=all
