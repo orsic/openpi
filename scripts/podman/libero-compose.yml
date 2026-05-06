@@ -51,6 +51,11 @@ services:
     volumes:
       - $PWD:/app
       - ../../data:/data
+      # Raw LIBERO .hdf5 demos (downloaded via libero/benchmark_scripts/download_libero_datasets.py)
+      # for the seg-encoded dataset converter. Harmless during normal eval — just ignored.
+      - ${LIBERO_HDF5_DIR:-~/datasets/libero}:/libero_hdf5
+      # LeRobot dataset cache, so converter output is persisted to the host.
+      - ${HF_LEROBOT_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
     environment:
       - CLIENT_ARGS
       - MUJOCO_GL=egl

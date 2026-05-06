@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import collections
 import dataclasses
 import logging
 import math
 import pathlib
+from typing import Literal
 
 import imageio
 from libero.libero import benchmark
@@ -11,6 +14,7 @@ from libero.libero.envs import OffScreenRenderEnv
 import numpy as np
 from openpi_client import image_tools
 from openpi_client import websocket_client_policy as _websocket_client_policy
+import segmentation as _seg
 import tqdm
 import tyro
 
@@ -36,6 +40,13 @@ class Args:
     )
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 50  # Number of rollouts per task
+
+    #################################################################################################################
+    # Segmentation-as-pseudo-RGB (probe how the frozen SigLIP encoder responds to texture-stripped input)
+    #################################################################################################################
+    use_segmentation: bool = False  # If True, replace RGB camera images with colorized segmentation masks.
+    seg_type: Literal["instance", "class"] = "instance"  # Which seg granularity to render.
+    neutralize_robot: bool = False  # If True, paint robot/gripper meshes a fixed dark gray instead of hashing.
 
     #################################################################################################################
     # Utils
@@ -82,7 +93,8 @@ def eval_libero(args: Args) -> None:
         initial_states = task_suite.get_task_init_states(task_id)
 
         # Initialize LIBERO environment and task description
-        env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
+        camera_segmentations = args.seg_type if args.use_segmentation else None
+        env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed, camera_segmentations)
 
         # Start episodes
         task_episodes, task_successes = 0, 0
@@ -91,6 +103,7 @@ def eval_libero(args: Args) -> None:
 
             # Reset environment
             env.reset()
+            palette = _seg.build_palette(env, args.neutralize_robot) if args.use_segmentation else None
             action_plan = collections.deque()
 
             # Set initial states
@@ -110,16 +123,22 @@ def eval_libero(args: Args) -> None:
                         t += 1
                         continue
 
-                    # Get preprocessed image
-                    # IMPORTANT: rotate 180 degrees to match train preprocessing
-                    img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
-                    wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
-                    img = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(img, args.resize_size, args.resize_size)
-                    )
-                    wrist_img = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
-                    )
+                    if args.use_segmentation:
+                        agent_seg = obs[f"agentview_segmentation_{args.seg_type}"]
+                        wrist_seg = obs[f"robot0_eye_in_hand_segmentation_{args.seg_type}"]
+                        img = _seg.encode_seg_to_rgb(agent_seg, palette, resize_to=args.resize_size)
+                        wrist_img = _seg.encode_seg_to_rgb(wrist_seg, palette, resize_to=args.resize_size)
+                    else:
+                        # Get preprocessed image
+                        # IMPORTANT: rotate 180 degrees to match train preprocessing
+                        img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+                        wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
+                        img = image_tools.convert_to_uint8(
+                            image_tools.resize_with_pad(img, args.resize_size, args.resize_size)
+                        )
+                        wrist_img = image_tools.convert_to_uint8(
+                            image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
+                        )
 
                     # Save preprocessed image for replay video
                     replay_images.append(img)
@@ -186,11 +205,13 @@ def eval_libero(args: Args) -> None:
     logging.info(f"Total episodes: {total_episodes}")
 
 
-def _get_libero_env(task, resolution, seed):
+def _get_libero_env(task, resolution, seed, camera_segmentations=None):
     """Initializes and returns the LIBERO environment, along with the task description."""
     task_description = task.language
     task_bddl_file = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     env_args = {"bddl_file_name": task_bddl_file, "camera_heights": resolution, "camera_widths": resolution}
+    if camera_segmentations is not None:
+        env_args["camera_segmentations"] = camera_segmentations
     env = OffScreenRenderEnv(**env_args)
     env.seed(seed)  # IMPORTANT: seed seems to affect object positions even when using fixed initial state
     return env, task_description

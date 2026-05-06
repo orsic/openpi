@@ -61,6 +61,66 @@ Terminal window 2:
 uv run scripts/serve_policy.py --env LIBERO
 ```
 
+## Finetuning with segmentation inputs
+
+This example also supports a probe where the policy is trained on **colorized
+segmentation masks** instead of raw RGB. Each MuJoCo instance gets a deterministic
+RGB triple (MD5 hash of its name → HSV hue), so the SigLIP encoder still sees
+"image-like" uint8 input but with all texture/lighting stripped.
+
+The flow has three steps. Steps 1 and 3 run inside the libero podman runtime;
+step 2 runs on the training host.
+
+### 1. Build a seg-encoded LeRobot dataset
+
+You need the raw LIBERO `.hdf5` demos (downloadable via
+`third_party/libero/benchmark_scripts/download_libero_datasets.py`) under
+`$HOME/datasets/libero` (override with `LIBERO_HDF5_DIR`). The compose file
+mounts that directory at `/libero_hdf5` and the LeRobot cache at
+`/root/.cache/huggingface`.
+
+```bash
+podman compose -f scripts/podman/libero-compose.yml run --rm \
+    --entrypoint /bin/bash runtime \
+    -c "source /.venv/bin/activate && \
+        python examples/libero/convert_libero_seg_to_lerobot.py \
+            --hdf5-dir /libero_hdf5 \
+            --repo-id local/libero_seg \
+            --resize-size 224"
+```
+
+The script replays each demo through the sim with `camera_segmentations=instance`,
+applies the same colorize + 180° flip + nearest-neighbor resize that
+`main.py --use-segmentation` uses, and writes 224×224 RGB frames. Output lands at
+`~/.cache/huggingface/lerobot/local/libero_seg`.
+
+### 2. Finetune
+
+The dataset's schema matches `physical-intelligence/libero`, so the existing
+`pi05_libero` config works with a `repo_id` override:
+
+```bash
+uv run scripts/compute_norm_stats.py pi05_libero --data.repo-id=local/libero_seg
+uv run scripts/train.py pi05_libero \
+    --data.repo-id=local/libero_seg \
+    --exp-name=pi05_libero_seg \
+    --overwrite
+```
+
+### 3. Evaluate
+
+Serve the trained checkpoint and run the eval client with `--use-segmentation`
+so the rendered frames at eval match what training saw:
+
+```bash
+export SERVER_ARGS="policy:checkpoint --policy.config pi05_libero --policy.dir ./checkpoints/pi05_libero_seg/<step>"
+export CLIENT_ARGS="--use-segmentation --seg-type instance"
+podman compose -f scripts/podman/libero-compose.yml up
+```
+
+Pass `--neutralize-robot` to the converter *and* eval (consistently) to suppress
+the robot's own pixels with a fixed gray.
+
 ## Results
 
 If you want to reproduce the following numbers, you can evaluate the checkpoint at `gs://openpi-assets/checkpoints/pi05_libero/`. This
