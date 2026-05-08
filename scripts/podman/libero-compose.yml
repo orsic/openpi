@@ -28,6 +28,7 @@ services:
     volumes:
       - $PWD:/app
       - ${OPENPI_DATA_HOME:-~/.cache/openpi}:/openpi_assets
+      - ${CHECKPOINT_BASE_DIR:-~/saves/openpi}:/checkpoints
     environment:
       - SERVER_ARGS
       - OPENPI_DATA_HOME=/openpi_assets

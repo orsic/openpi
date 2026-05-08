@@ -15,9 +15,8 @@
 #   export TRAIN_ARGS="pi05_libero --data.repo-id=local/libero_seg --exp-name=pi05_libero_seg --overwrite"
 #   podman compose -f scripts/podman/train-compose.yml run --rm train
 #
-# Override checkpoint directory (default: ./checkpoints inside the repo):
+# Checkpoint directory defaults to ~/saves/openpi; override with:
 #   export CHECKPOINT_BASE_DIR=/mnt/fast_ssd/checkpoints
-#   # append --checkpoint-base-dir=/checkpoints to TRAIN_ARGS; the dir is mounted automatically
 
 services:
   train:
@@ -34,7 +33,7 @@ services:
       - $PWD:/app
       - ${OPENPI_DATA_HOME:-~/.cache/openpi}:/openpi_assets
       - ${HF_LEROBOT_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
-      - ${CHECKPOINT_BASE_DIR:-$PWD/checkpoints}:/checkpoints
+      - ${CHECKPOINT_BASE_DIR:-~/saves/openpi}:/checkpoints
     environment:
       - TRAIN_ARGS
       - TRAIN_SCRIPT=${TRAIN_SCRIPT:-scripts/train.py}
@@ -43,7 +42,7 @@ services:
       - WANDB_API_KEY=${WANDB_API_KEY:-}
     devices:
       - nvidia.com/gpu=all
-    command: ["/bin/bash", "-c", "uv run $TRAIN_SCRIPT $TRAIN_ARGS ${CHECKPOINT_BASE_DIR:+--checkpoint-base-dir=/checkpoints}"]
+    command: ["/bin/bash", "-c", "uv run $TRAIN_SCRIPT $TRAIN_ARGS --checkpoint-base-dir=/checkpoints"]
 
   convert:
     image: localhost/libero_convert
