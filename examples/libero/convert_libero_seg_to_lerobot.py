@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import pathlib
+import re
 import shutil
 
 import h5py
@@ -43,6 +44,28 @@ import tyro
 # Frames to drop at the start of each demo: LIBERO's force sensor needs a few
 # steps to settle, mirroring `third_party/libero/scripts/create_dataset.py`.
 _CAP_FRAMES = 5
+
+# LIBERO assets live here in the submodule (absolute path at runtime).
+_LIBERO_ASSETS = str(pathlib.Path(get_libero_path("assets")).resolve())
+
+
+def _fix_libero_paths(xml_str: str) -> str:
+    """Replace hardcoded LIBERO developer asset paths with the local submodule path.
+
+    HDF5 model XMLs embed absolute paths from the original recording machine
+    (e.g. /home/yifengz/…/chiliocosm/assets/…). We locate the 'assets/'
+    component and rebase everything after it onto _LIBERO_ASSETS.
+    Robosuite paths (containing "robosuite" in the prefix) are left unchanged
+    so that postprocess_model_xml can handle them separately.
+    """
+
+    def _replace(m: re.Match) -> str:
+        prefix = m.group(0)
+        if "robosuite" in prefix:
+            return prefix
+        return _LIBERO_ASSETS + "/"
+
+    return re.sub(r"[^\s\"']*?/assets/", _replace, xml_str)
 
 
 @dataclasses.dataclass
@@ -101,7 +124,7 @@ def _replay_demo(
     dataset: LeRobotDataset,
 ) -> int:
     """Replay one demo, push frames to dataset. Returns number of frames written."""
-    model_xml = postprocess_model_xml(demo_grp.attrs["model_file"], {})
+    model_xml = postprocess_model_xml(_fix_libero_paths(demo_grp.attrs["model_file"]), {})
     states = demo_grp["states"][()]
     actions = np.asarray(demo_grp["actions"][()], dtype=np.float32)
 
@@ -246,4 +269,4 @@ def main(args: Args) -> None:
 
 
 if __name__ == "__main__":
-    tyro.cli(main)
+    main(tyro.cli(Args))

@@ -28,6 +28,10 @@ class Checkpoint:
     config: str
     # Checkpoint directory (e.g., "checkpoints/pi0_aloha_sim/exp/10000").
     dir: str
+    # Override the dataset repo_id used for norm-stats lookup. Needed when the
+    # checkpoint was trained with --data.repo-id different from the config default
+    # (e.g., "local/libero_seg" vs the config's "physical-intelligence/libero").
+    repo_id: str | None = None
 
 
 @dataclasses.dataclass
@@ -89,8 +93,14 @@ def create_policy(args: Args) -> _policy.Policy:
     """Create a policy from the given arguments."""
     match args.policy:
         case Checkpoint():
+            train_config = _config.get_config(args.policy.config)
+            if args.policy.repo_id is not None:
+                train_config = dataclasses.replace(
+                    train_config,
+                    data=dataclasses.replace(train_config.data, repo_id=args.policy.repo_id),
+                )
             return _policy_config.create_trained_policy(
-                _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
+                train_config, args.policy.dir, default_prompt=args.default_prompt
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

@@ -15,22 +15,20 @@ COPY --from=ghcr.io/astral-sh/uv:0.5.1 /uv /uvx /bin/
 WORKDIR /app
 
 # Needed because LeRobot uses git-lfs.
-RUN apt-get update && apt-get install -y git git-lfs linux-headers-generic build-essential clang
+RUN apt-get update && apt-get install -y git git-lfs linux-headers-generic build-essential clang cmake
 
 # Copy from the cache instead of linking since it's a mounted volume.
 ENV UV_LINK_MODE=copy
-
-# Write the virtual environment outside of the project directory so it doesn't
-# leak out of the container when we mount the application code.
+# Place the venv outside /app so it survives the runtime volume mount.
 ENV UV_PROJECT_ENVIRONMENT=/.venv
 
-RUN uv venv --python 3.11.9 $UV_PROJECT_ENVIRONMENT
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=packages/openpi-client/pyproject.toml,target=packages/openpi-client/pyproject.toml \
     --mount=type=bind,source=packages/openpi-client/src,target=packages/openpi-client/src \
-    GIT_LFS_SKIP_SMUDGE=1 uv sync --frozen --no-install-project --no-dev
+    GIT_LFS_SKIP_SMUDGE=1 uv sync --frozen --no-install-project --no-dev \
+        --python 3.11.9 --exclude-newer 2026-04-20T00:00:00Z
 
 COPY src/openpi/models_pytorch/transformers_replace/ /tmp/transformers_replace/
 RUN /.venv/bin/python -c "import transformers; print(transformers.__file__)" | xargs dirname | xargs -I{} cp -r /tmp/transformers_replace/* {} && rm -rf /tmp/transformers_replace

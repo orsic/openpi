@@ -27,23 +27,25 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Copy from the cache instead of linking since it's a mounted volume
+# Copy from the cache instead of linking since it's a mounted volume.
 ENV UV_LINK_MODE=copy
-
-# Write the virtual environment outside of the project directory so it doesn't
-# leak out of the container when we mount the application code.
-ENV UV_PROJECT_ENVIRONMENT=/.venv
 
 # Copy the requirements files so we can install dependencies.
 # The rest of the project is mounted as a volume, so we don't need to rebuild on changes.
-# This strategy is best for development-style usage.
 COPY ./examples/libero/requirements.txt /tmp/requirements.txt
 COPY ./third_party/libero/requirements.txt /tmp/requirements-libero.txt
 COPY ./packages/openpi-client/pyproject.toml /tmp/openpi-client/pyproject.toml
 
-# Install python dependencies.
-RUN uv venv --python 3.8 $UV_PROJECT_ENVIRONMENT
-RUN uv pip sync /tmp/requirements.txt /tmp/requirements-libero.txt /tmp/openpi-client/pyproject.toml --extra-index-url https://download.pytorch.org/whl/cu113 --index-strategy=unsafe-best-match
+# Create venv with uv-managed Python 3.8 and activate it permanently via ENV so
+# no explicit `source` is needed in CMD or entrypoints.
+RUN uv venv --python 3.8 /.venv
+ENV VIRTUAL_ENV=/.venv PATH=/.venv/bin:$PATH
+
+RUN uv pip sync \
+    /tmp/requirements.txt /tmp/requirements-libero.txt /tmp/openpi-client/pyproject.toml \
+    --extra-index-url https://download.pytorch.org/whl/cu113 \
+    --index-strategy=unsafe-best-match
+
 ENV PYTHONPATH=/app:/app/packages/openpi-client/src:/app/third_party/libero
 
 # Create a default config file to avoid an input prompt from LIBERO's init script.
@@ -59,4 +61,4 @@ EOF
 
 RUN mkdir -p /usr/share/glvnd/egl_vendor.d && echo '{"file_format_version" : "1.0.0", "ICD" : { "library_path" : "libEGL_nvidia.so.0" }}' > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
 
-CMD ["/bin/bash", "-c", "source /.venv/bin/activate && python examples/libero/main.py $CLIENT_ARGS"]
+CMD ["/bin/bash", "-c", "python examples/libero/main.py $CLIENT_ARGS"]

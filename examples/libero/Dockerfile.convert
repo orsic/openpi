@@ -1,0 +1,57 @@
+# Dockerfile for the seg-encoded dataset converter.
+#
+# Builds on top of openpi_server (Python 3.11, JAX, lerobot already installed)
+# and adds the LIBERO simulation stack (MuJoCo, robosuite) needed to replay demos.
+#
+# Run via:
+#   podman compose -f scripts/podman/train-compose.yml run --rm convert
+
+FROM localhost/openpi_server
+ENV PATH=/.venv/bin:$PATH
+
+# MuJoCo / OpenGL rendering dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libosmesa6-dev \
+    libgl1-mesa-glx \
+    libegl1 \
+    libglew-dev \
+    libglfw3-dev \
+    libgles2-mesa-dev \
+    libglib2.0-0 \
+    libsm6 \
+    libxrender1 \
+    libxext6 \
+    cargo \
+    && rm -rf /var/lib/apt/lists/*
+
+# Minimal LIBERO sim deps for the converter: h5py to read .hdf5, robosuite/bddl
+# to drive the sim, easydict/cloudpickle pulled in by LIBERO internals.
+# No version pins — we take whatever resolves cleanly on Python 3.11.
+# The LIBERO Python package itself is imported from /app/third_party/libero via PYTHONPATH.
+RUN uv pip install --python /.venv/bin/python \
+    h5py \
+    "robosuite==1.4.1" \
+    "bddl==1.0.1" \
+    easydict \
+    cloudpickle \
+    future \
+    matplotlib \
+    gym
+
+ENV PYTHONPATH=/app:/app/packages/openpi-client/src:/app/third_party/libero
+
+# LIBERO config to suppress its interactive init prompt.
+ENV LIBERO_CONFIG_PATH=/tmp/libero
+RUN mkdir -p /tmp/libero && printf '%s\n' \
+    'benchmark_root: /app/third_party/libero/libero/libero' \
+    'bddl_files: /app/third_party/libero/libero/libero/bddl_files' \
+    'init_states: /app/third_party/libero/libero/libero/init_files' \
+    'datasets: /app/third_party/libero/libero/datasets' \
+    'assets: /app/third_party/libero/libero/libero/assets' \
+    > /tmp/libero/config.yaml
+
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && \
+    echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' \
+    > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+
+CMD ["/bin/bash", "-c", "python examples/libero/convert_libero_seg_to_lerobot.py $CONVERT_ARGS"]

@@ -7,7 +7,6 @@ to the config assets directory.
 
 import numpy as np
 import tqdm
-import tyro
 
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
@@ -86,8 +85,7 @@ def create_rlds_dataloader(
     return data_loader, num_batches
 
 
-def main(config_name: str, max_frames: int | None = None):
-    config = _config.get_config(config_name)
+def main(config: _config.TrainConfig, max_frames: int | None = None):
     data_config = config.data.create(config.assets_dirs, config.model)
 
     if data_config.rlds_data_dir is not None:
@@ -114,4 +112,10 @@ def main(config_name: str, max_frames: int | None = None):
 
 
 if __name__ == "__main__":
-    tyro.cli(main)
+    import sys
+
+    # exp_name is required by TrainConfig but unused here; supply a default so the
+    # user only needs to specify the config name and data overrides.
+    if not any(a.startswith("--exp-name") for a in sys.argv[1:]):
+        sys.argv.append("--exp-name=norm_stats")
+    main(_config.cli())

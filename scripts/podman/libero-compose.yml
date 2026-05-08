@@ -21,6 +21,7 @@ services:
     build:
       context: ../..
       dockerfile: Containerfile
+    pull_policy: build
     init: true
     tty: true
     network_mode: host
@@ -42,6 +43,7 @@ services:
     build:
       context: ../..
       dockerfile: examples/libero/Dockerfile
+    pull_policy: build
     init: true
     tty: true
     network_mode: host
