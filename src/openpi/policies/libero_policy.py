@@ -84,6 +84,30 @@ class LiberoInputs(transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class LiberoPanopticDepthToRGB(transforms.DataTransformFn):
+    """Reconstruct the legacy seg+depth RGB encoding from panoptic seg + uint16 depth.
+
+    Applied as a repack transform so downstream RepackTransform / LiberoInputs
+    see the same image/wrist_image keys as the old encode_seg_depth_to_rgb format.
+    Only used when loading the new local/libero_panoptic_depth dataset.
+    """
+
+    def __call__(self, data: dict) -> dict:
+        data = dict(data)
+        data["image"] = _panoptic_depth_to_old_rgb(data["agent_seg"], data["agent_depth"])
+        data["wrist_image"] = _panoptic_depth_to_old_rgb(data["wrist_seg"], data["wrist_depth"])
+        return data
+
+
+def _panoptic_depth_to_old_rgb(seg_panoptic: np.ndarray, depth_u16: np.ndarray) -> np.ndarray:
+    """(H,W,2) uint8 + (H,W,1) uint16 -> (H,W,3) uint8 matching the old encoding."""
+    r = np.zeros(seg_panoptic.shape[:2], dtype=np.uint8)
+    g = seg_panoptic[..., 1]
+    b = (depth_u16.squeeze(-1).astype(np.uint32) // 257).astype(np.uint8)
+    return np.stack([r, g, b], axis=-1)
+
+
+@dataclasses.dataclass(frozen=True)
 class LiberoOutputs(transforms.DataTransformFn):
     """
     This class is used to convert outputs from the model back the the dataset specific format. It is

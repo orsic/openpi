@@ -288,6 +288,10 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
     """
 
     extra_delta_transform: bool = False
+    # When True, prepend LiberoPanopticDepthToRGB to repack_transforms so the
+    # new local/libero_panoptic_depth dataset produces the same image/wrist_image
+    # tensors that the old encode_seg_depth_to_rgb encoding produced.
+    panoptic_depth_compat: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -299,19 +303,21 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         # For your own dataset, first figure out what keys your environment passes to the policy server
         # and then modify the mappings below so your dataset's keys get matched to those target keys.
         # The repack transform simply remaps key names here.
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "observation/image": "image",
-                        "observation/wrist_image": "wrist_image",
-                        "observation/state": "state",
-                        "actions": "actions",
-                        "prompt": "prompt",
-                    }
-                )
-            ]
+        repack_inputs = []
+        if self.panoptic_depth_compat:
+            repack_inputs.append(libero_policy.LiberoPanopticDepthToRGB())
+        repack_inputs.append(
+            _transforms.RepackTransform(
+                {
+                    "observation/image": "image",
+                    "observation/wrist_image": "wrist_image",
+                    "observation/state": "state",
+                    "actions": "actions",
+                    "prompt": "prompt",
+                }
+            )
         )
+        repack_transform = _transforms.Group(inputs=repack_inputs)
 
         # The data transforms are applied to the data coming from the dataset *and* during inference.
         # Below, we define the transforms for data going into the model (``inputs``) and the transforms
@@ -793,6 +799,31 @@ _CONFIGS = [
             extra_delta_transform=False,
         ),
         # Freeze everything except the SigLIP vision encoder (PaliGemma.img).
+        freeze_filter=nnx.Not(nnx_utils.PathRegex(".*PaliGemma.*img.*")),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_libero/params"),
+        num_train_steps=30_000,
+    ),
+    # Same as pi05_libero_vision_depth but reads the new local/libero_panoptic_depth
+    # dataset (panoptic seg + uint16 depth) and reconstructs the legacy RGB encoding
+    # on the fly via panoptic_depth_compat=True.
+    TrainConfig(
+        name="pi05_libero_panoptic_depth_compat",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="local/libero_panoptic_depth",
+            base_config=DataConfig(prompt_from_task=True),
+            panoptic_depth_compat=True,
+            extra_delta_transform=False,
+        ),
         freeze_filter=nnx.Not(nnx_utils.PathRegex(".*PaliGemma.*img.*")),
         batch_size=256,
         lr_schedule=_optimizer.CosineDecaySchedule(

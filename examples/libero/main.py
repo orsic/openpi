@@ -93,7 +93,7 @@ def eval_libero(args: Args) -> None:
         initial_states = task_suite.get_task_init_states(task_id)
 
         # Initialize LIBERO environment and task description
-        camera_segmentations = args.seg_type if args.use_segmentation else None
+        camera_segmentations = ["instance", "class"] if args.use_segmentation else None
         env, task_description = _get_libero_env(
             task, LIBERO_ENV_RESOLUTION, args.seed, camera_segmentations, camera_depths=args.use_segmentation
         )
@@ -125,10 +125,20 @@ def eval_libero(args: Args) -> None:
                         continue
 
                     if args.use_segmentation:
-                        agent_seg = obs[f"agentview_segmentation_{args.seg_type}"]
-                        wrist_seg = obs[f"robot0_eye_in_hand_segmentation_{args.seg_type}"]
-                        img = _seg.encode_seg_depth_to_rgb(agent_seg, obs["agentview_depth"], resize_to=args.resize_size)
-                        wrist_img = _seg.encode_seg_depth_to_rgb(wrist_seg, obs["robot0_eye_in_hand_depth"], resize_to=args.resize_size)
+                        agent_depth = obs["agentview_depth"]
+                        wrist_depth = obs["robot0_eye_in_hand_depth"]
+                        agent_seg_inst = obs["agentview_segmentation_instance"]
+                        wrist_seg_inst = obs["robot0_eye_in_hand_segmentation_instance"]
+                        # Model input: legacy encode_seg_depth_to_rgb encoding (unchanged)
+                        img = _seg.encode_seg_depth_to_rgb(agent_seg_inst, agent_depth, resize_to=args.resize_size)
+                        wrist_img = _seg.encode_seg_depth_to_rgb(wrist_seg_inst, wrist_depth, resize_to=args.resize_size)
+                        # Video: plasma depth + colored seg overlay
+                        vis_img = _seg.visualize_seg_depth(
+                            agent_seg_inst,
+                            obs["agentview_segmentation_class"],
+                            agent_depth,
+                            resize_to=args.resize_size,
+                        )
                     else:
                         # Get preprocessed image
                         # IMPORTANT: rotate 180 degrees to match train preprocessing
@@ -142,7 +152,7 @@ def eval_libero(args: Args) -> None:
                         )
 
                     # Save preprocessed image for replay video
-                    replay_images.append(img)
+                    replay_images.append(vis_img if args.use_segmentation else img)
 
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk

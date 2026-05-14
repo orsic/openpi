@@ -61,79 +61,89 @@ Terminal window 2:
 uv run scripts/serve_policy.py --env LIBERO
 ```
 
-## Finetuning with segmentation inputs
+## Finetuning with panoptic segmentation + depth inputs
 
-This example also supports a probe where the policy is finetuned on **colorized
-segmentation masks** instead of raw RGB. Each MuJoCo instance gets a deterministic
-RGB triple (MD5 hash of its name → HSV hue), so the SigLIP encoder still sees
-"image-like" uint8 input but with all texture/lighting stripped.
+This example fine-tunes the policy on **panoptic segmentation + depth** instead
+of raw RGB. The dataset stores raw instance/class IDs and uint16 depth; the
+training pipeline reconstructs the policy's image input on the fly. At eval
+time `main.py --use-segmentation` applies the same encoding live from the sim.
 
 All four steps run inside podman. Steps 1 and 2 use the `libero` runtime image
 (MuJoCo); steps 3 and 4 use the `openpi_server` image (JAX/training).
 
-### 1. Build a seg-encoded LeRobot dataset
+Prerequisites:
 
-The `convert` service needs the LIBERO submodule:
 ```bash
 git submodule update --init third_party/libero
 ```
 
+### 1. Generate dataset
+
+Replays each raw LIBERO `.hdf5` demo through the sim with both instance and
+class segmentation enabled, and writes `(agent_seg, wrist_seg, agent_depth,
+wrist_depth, state, actions, task)` tuples to a LeRobot dataset. Output lands
+at `~/.cache/huggingface/lerobot/local/libero_panoptic_depth`.
+
 You need the raw LIBERO `.hdf5` demos (downloadable via
-`third_party/libero/benchmark_scripts/download_libero_datasets.py`) under
-`$HOME/datasets/libero` (override with `LIBERO_HDF5_DIR`). The compose file
-mounts that directory at `/libero_hdf5` and the LeRobot cache at
-`~/.cache/huggingface`.
+`third_party/libero/benchmark_scripts/download_libero_datasets.py`) mounted or
+symlinked at `/libero_hdf5`.
 
 ```bash
-export CONVERT_ARGS="--hdf5-dir /libero_hdf5 --repo-id local/libero_seg --resize-size 224"
-podman compose -f scripts/podman/train-compose.yml run --rm convert
+podman compose -f scripts/podman/libero-compose.yml run --rm runtime \
+    python examples/libero/convert_libero_seg_to_lerobot.py \
+    --hdf5-dir /libero_hdf5 \
+    --repo-id local/libero_panoptic_depth \
+    --resize-size 224
 ```
-
-The script replays each demo through the sim with `camera_segmentations=instance`,
-applies the same colorize + 180° flip + nearest-neighbor resize that
-`main.py --use-segmentation` uses at eval, and writes 224×224 RGB frames. Output
-lands at `~/.cache/huggingface/lerobot/local/libero_seg`.
 
 ### 2. Compute normalization statistics
 
-The training pipeline requires per-key mean/std stats for state and action
-normalization. They are computed once from the converted dataset and saved to
-`~/.cache/openpi/local/libero_seg/`.
+Computes per-key mean/std stats for state and action normalization from the
+new dataset. Stats are saved to `~/.cache/openpi/local/libero_panoptic_depth/`.
 
 ```bash
-export OPENPI_DATA_HOME="$HOME/.cache/openpi"
-export TRAIN_SCRIPT=scripts/compute_norm_stats.py
-export TRAIN_ARGS="pi05_libero --data.repo-id=local/libero_seg"
+OPENPI_DATA_HOME="$HOME/.cache/openpi" \
+TRAIN_SCRIPT=scripts/compute_norm_stats.py \
+TRAIN_ARGS="pi05_libero_panoptic_depth_compat" \
 podman compose -f scripts/podman/train-compose.yml run --rm train
 ```
 
-### 3. Finetune
+### 3. Train
 
-`pi05_libero` loads `pi05_base` weights from GCS and continues training on the
-segmentation dataset — this is a standard finetuning run. The compose file sets
-`shm_size: 2g` for NCCL multi-GPU communication.
+Loads `pi05_libero` weights and fine-tunes on the panoptic depth dataset. The
+`pi05_libero_panoptic_depth_compat` config reconstructs the legacy
+seg+depth RGB encoding on the fly, so the model sees the same image format at
+training and eval. The compose file sets `shm_size: 2g` for NCCL.
 
 ```bash
-export OPENPI_DATA_HOME="$HOME/.cache/openpi"
-export TRAIN_ARGS="pi05_libero --data.repo-id=local/libero_seg --exp-name=pi05_libero_seg --overwrite"
+WANDB_API_KEY=$(cat ~/.config/wandb/api.key) \
+TRAIN_SCRIPT=scripts/train.py \
+OPENPI_DATA_HOME="$HOME/.cache/openpi" \
+TRAIN_ARGS="pi05_libero_panoptic_depth_compat \
+    --exp-name=pi05_libero_panoptic_depth_compat \
+    --overwrite \
+    --num-train-steps=4000" \
 podman compose -f scripts/podman/train-compose.yml run --rm train
 ```
 
-Checkpoints are written to `./checkpoints/pi05_libero_seg/`.
+Checkpoints are written to `./checkpoints/pi05_libero_panoptic_depth_compat/`.
 
 ### 4. Evaluate
 
 Serve the trained checkpoint and run the eval client with `--use-segmentation`
-so the rendered frames at eval match what training saw:
+so the rendered obs at eval match the encoding seen during training:
 
 ```bash
-export SERVER_ARGS="policy:checkpoint --policy.config pi05_libero --policy.dir ./checkpoints/pi05_libero_seg/<step>"
-export CLIENT_ARGS="--use-segmentation --seg-type instance"
+OPENPI_DATA_HOME="$HOME/.cache/openpi" \
+SERVER_ARGS="--env LIBERO policy:checkpoint \
+    --policy.config pi05_libero \
+    --policy.dir /checkpoints/pi05_libero_panoptic_depth_compat/pi05_libero_panoptic_depth_compat/<step> \
+    --policy.repo-id local/libero_panoptic_depth" \
+CLIENT_ARGS="--use-segmentation --seg-type instance --task-suite-name libero_spatial" \
 podman compose -f scripts/podman/libero-compose.yml up
 ```
 
-Pass `--neutralize-robot` to the converter *and* eval (consistently) to suppress
-the robot's own pixels with a fixed gray.
+Replace `<step>` with the checkpoint step to evaluate (e.g. `3999`).
 
 ## Results
 

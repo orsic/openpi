@@ -1,17 +1,21 @@
-"""Convert LIBERO .hdf5 demos into a LeRobot dataset of seg-encoded pseudo-RGB.
+"""Convert LIBERO .hdf5 demos into a LeRobot dataset with panoptic seg + depth.
 
-Replays each recorded demo through the LIBERO sim with `camera_segmentations="instance"`
-enabled, applies the same colorize-then-resize pipeline that `examples/libero/main.py`
-uses at eval, and writes (image, wrist_image, state, actions, task) tuples to a new
-LeRobot dataset. The resulting dataset has the same schema as
-`physical-intelligence/libero` so it drops into the existing `pi05_libero` config via
-`--data.repo-id=...`.
+Replays each recorded demo through the LIBERO sim with both instance and class
+segmentation enabled, and stores raw panoptic segmentation and uint16 depth
+arrays (no color encoding). Features per frame:
+
+    agent_seg / wrist_seg  (H, W, 2) uint8  — ch0=class ID, ch1=instance ID
+    agent_depth / wrist_depth  (H, W, 1) uint16  — depth * 65535
+
+Use the `pi05_libero_panoptic_depth_compat` training config to load this
+dataset and reconstruct the legacy encode_seg_depth_to_rgb encoding on the fly,
+so existing checkpoints see byte-identical inputs.
 
 Usage (inside the libero podman runtime):
 
     python examples/libero/convert_libero_seg_to_lerobot.py \\
         --hdf5-dir /libero_hdf5 \\
-        --repo-id local/libero_seg \\
+        --repo-id local/libero_panoptic_depth \\
         --resize-size 224
 
 The .hdf5 files are expected to be the raw LIBERO demonstrations (downloadable via
@@ -71,8 +75,7 @@ def _fix_libero_paths(xml_str: str) -> str:
 @dataclasses.dataclass
 class Args:
     hdf5_dir: pathlib.Path
-    repo_id: str = "local/libero_seg_depth"
-    seg_type: str = "instance"  # "instance" or "class"
+    repo_id: str = "local/libero_panoptic_depth"
     render_size: int = 256  # MuJoCo render size; matches LIBERO demos.
     resize_size: int = 224  # Final stored resolution; matches the model input.
     fps: int = 10
@@ -115,7 +118,6 @@ def _replay_demo(
     env: OffScreenRenderEnv,
     demo_grp: h5py.Group,
     *,
-    seg_type: str,
     resize_size: int,
     divergence_warn: float,
     task_str: str,
@@ -137,14 +139,22 @@ def _replay_demo(
     written = 0
     for j, action in enumerate(actions):
         if j >= _CAP_FRAMES:
-            agent_seg = obs[f"agentview_segmentation_{seg_type}"]
-            wrist_seg = obs[f"robot0_eye_in_hand_segmentation_{seg_type}"]
             agent_depth = obs["agentview_depth"]
             wrist_depth = obs["robot0_eye_in_hand_depth"]
             dataset.add_frame(
                 {
-                    "image": _seg.encode_seg_depth_to_rgb(agent_seg, agent_depth, resize_to=resize_size),
-                    "wrist_image": _seg.encode_seg_depth_to_rgb(wrist_seg, wrist_depth, resize_to=resize_size),
+                    "agent_seg": _seg.encode_panoptic(
+                        obs["agentview_segmentation_class"],
+                        obs["agentview_segmentation_instance"],
+                        resize_to=resize_size,
+                    ),
+                    "wrist_seg": _seg.encode_panoptic(
+                        obs["robot0_eye_in_hand_segmentation_class"],
+                        obs["robot0_eye_in_hand_segmentation_instance"],
+                        resize_to=resize_size,
+                    ),
+                    "agent_depth": _seg.encode_depth_u16(agent_depth, resize_to=resize_size),
+                    "wrist_depth": _seg.encode_depth_u16(wrist_depth, resize_to=resize_size),
                     "state": _build_state(obs),
                     "actions": action,
                     "task": task_str,
@@ -181,7 +191,7 @@ def _convert_hdf5(
             bddl_file_name=str(bddl_path),
             camera_heights=args.render_size,
             camera_widths=args.render_size,
-            camera_segmentations=args.seg_type,
+            camera_segmentations=["instance", "class"],
             camera_depths=True,
         )
         try:
@@ -197,7 +207,6 @@ def _convert_hdf5(
                 wrote = _replay_demo(
                     env,
                     f["data"][demo_key],
-                    seg_type=args.seg_type,
                     resize_size=args.resize_size,
                     divergence_warn=args.divergence_warn,
                     task_str=task_str,
@@ -227,26 +236,19 @@ def main(args: Args) -> None:
             raise FileExistsError(f"{output_path} exists. Pass --overwrite to replace it.")
         shutil.rmtree(output_path)
 
+    H = W = args.resize_size
     dataset = LeRobotDataset.create(
         repo_id=args.repo_id,
         robot_type="panda",
         fps=args.fps,
         features={
-            "image": {
-                "dtype": "image",
-                "shape": (args.resize_size, args.resize_size, 3),
-                "names": ["height", "width", "channel"],
-            },
-            "wrist_image": {
-                "dtype": "image",
-                "shape": (args.resize_size, args.resize_size, 3),
-                "names": ["height", "width", "channel"],
-            },
+            "agent_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
+            "wrist_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
+            "agent_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
+            "wrist_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
             "state": {"dtype": "float32", "shape": (8,), "names": ["state"]},
             "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
         },
-        image_writer_threads=10,
-        image_writer_processes=5,
     )
 
     total_demos = 0

@@ -11,6 +11,8 @@ from __future__ import annotations
 import colorsys
 import hashlib
 
+import matplotlib.cm
+import matplotlib.colors
 import numpy as np
 from openpi_client import image_tools
 from PIL import Image
@@ -161,6 +163,57 @@ def encode_depth_u16(
     if resize_to is not None and d.shape != (resize_to, resize_to):
         d = image_tools.resize_with_pad(d, resize_to, resize_to, method=Image.NEAREST)[0]
     return np.clip(d * 65535, 0, 65535).astype(np.uint16)[..., np.newaxis]
+
+
+def visualize_seg_depth(
+    seg_instance: np.ndarray,
+    seg_class: np.ndarray,
+    depth: np.ndarray,
+    *,
+    resize_to: int | None = None,
+    depth_min: float | None = None,
+    depth_max: float | None = None,
+) -> np.ndarray:
+    """Visualization image for video: plasma depth + 5% opacity instance overlay.
+
+    Class ID determines the base hue (golden-angle spacing); instance ID adds a
+    small hue offset. Background pixels (instance ID = 0) show plain plasma depth.
+
+    Args:
+        seg_instance: (H, W, 1) int, instance IDs from MuJoCo.
+        seg_class: (H, W, 1) int, class IDs from MuJoCo.
+        depth: (H, W, 1) float32 in [0, 1] (MuJoCo normalized depth buffer).
+        resize_to: if given, NEAREST-resize to this square size.
+        depth_min: lower bound for depth normalization. Defaults to per-frame min.
+        depth_max: upper bound for depth normalization. Defaults to per-frame max.
+    Returns:
+        (H, W, 3) uint8 visualization image.
+    """
+    inst = np.ascontiguousarray(seg_instance.squeeze(-1)[::-1, ::-1].astype(np.uint8))
+    cls = np.ascontiguousarray(seg_class.squeeze(-1)[::-1, ::-1].astype(np.uint8))
+    d = np.ascontiguousarray(depth.squeeze(-1)[::-1, ::-1])
+
+    if resize_to is not None and inst.shape != (resize_to, resize_to):
+        inst = image_tools.resize_with_pad(inst, resize_to, resize_to, method=Image.NEAREST)[0]
+        cls = image_tools.resize_with_pad(cls, resize_to, resize_to, method=Image.NEAREST)[0]
+        d = image_tools.resize_with_pad(d, resize_to, resize_to, method=Image.NEAREST)[0]
+
+    lo = d.min() if depth_min is None else depth_min
+    hi = d.max() if depth_max is None else depth_max
+    depth_f = np.clip((d - lo) / (hi - lo + 1e-8), 0.0, 1.0)
+    bg_f = matplotlib.cm.plasma(depth_f)[..., :3]
+
+    mask = inst > 0
+    h_inst = np.zeros_like(depth_f)
+    h_inst[mask] = (
+        cls[mask].astype(np.float64) * (137.508 / 360.0)
+        + inst[mask].astype(np.float64) * (7.3 / 360.0)
+    ) % 1.0
+
+    seg_f = matplotlib.colors.hsv_to_rgb(np.stack([h_inst, np.where(mask, 0.9, 0.0), np.where(mask, 1.0, 0.0)], axis=-1))
+    alpha = np.where(mask, 0.5, 0.0)[..., np.newaxis]
+    out_f = seg_f * alpha + bg_f * (1.0 - alpha)
+    return (np.clip(out_f, 0.0, 1.0) * 255).astype(np.uint8)
 
 
 def panoptic_depth_to_old_rgb(
