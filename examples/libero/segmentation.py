@@ -76,3 +76,110 @@ def encode_seg_to_rgb(
         # shape (1, H', W'), so index [0] to drop the leading batch dim.
         mask = image_tools.resize_with_pad(mask, resize_to, resize_to, method=Image.NEAREST)[0]
     return palette[mask]
+
+
+def encode_seg_depth_to_rgb(
+    seg: np.ndarray,
+    depth: np.ndarray,
+    *,
+    resize_to: int | None = None,
+) -> np.ndarray:
+    """Encode instance seg + depth into a 3-channel uint8 image.
+
+    R = instance_id >> 8  (high byte)
+    G = instance_id & 0xFF (low byte)
+    B = depth normalized to [0, 255]
+
+    This encoding is lossless for up to 65535 unique instance IDs and encodes
+    depth without requiring a palette. Applies the same 180° flip as
+    encode_seg_to_rgb for consistency across the pipeline.
+
+    Args:
+        seg: (H, W, 1) integer array of instance IDs.
+        depth: (H, W, 1) float32 array in [0, 1] (MuJoCo convention).
+        resize_to: if given, NEAREST-resize both channels to this square size.
+    Returns:
+        (H, W, 3) uint8 array.
+    """
+    # IDs are < 256 for all current LIBERO scenes (build_palette enforces this),
+    # so uint8 resize is safe; we still split into two channels for future-proofing.
+    ids = np.ascontiguousarray(seg.squeeze(-1)[::-1, ::-1].astype(np.uint8))
+    b = np.ascontiguousarray(np.clip(depth.squeeze(-1)[::-1, ::-1] * 255, 0, 255).astype(np.uint8))
+
+    if resize_to is not None and ids.shape != (resize_to, resize_to):
+        ids = image_tools.resize_with_pad(ids, resize_to, resize_to, method=Image.NEAREST)[0]
+        b = image_tools.resize_with_pad(b, resize_to, resize_to, method=Image.NEAREST)[0]
+
+    ids16 = ids.astype(np.uint16)
+    r = ((ids16 >> 8) & 0xFF).astype(np.uint8)
+    g = (ids16 & 0xFF).astype(np.uint8)
+    return np.stack([r, g, b], axis=-1)
+
+
+def encode_panoptic(
+    seg_class: np.ndarray,
+    seg_instance: np.ndarray,
+    *,
+    resize_to: int | None = None,
+) -> np.ndarray:
+    """Encode class + instance seg masks into a 2-channel uint8 array.
+
+    Channel 0 = class ID, channel 1 = instance ID.
+    Applies the standard 180° flip and optional NEAREST resize.
+
+    Args:
+        seg_class: (H, W, 1) integer class IDs.
+        seg_instance: (H, W, 1) integer instance IDs.
+        resize_to: if given, NEAREST-resize to this square size.
+    Returns:
+        (H, W, 2) uint8 array.
+    """
+    cls = np.ascontiguousarray(seg_class.squeeze(-1)[::-1, ::-1].astype(np.uint8))
+    inst = np.ascontiguousarray(seg_instance.squeeze(-1)[::-1, ::-1].astype(np.uint8))
+    if resize_to is not None and cls.shape != (resize_to, resize_to):
+        cls = image_tools.resize_with_pad(cls, resize_to, resize_to, method=Image.NEAREST)[0]
+        inst = image_tools.resize_with_pad(inst, resize_to, resize_to, method=Image.NEAREST)[0]
+    return np.stack([cls, inst], axis=-1)
+
+
+def encode_depth_u16(
+    depth: np.ndarray,
+    *,
+    resize_to: int | None = None,
+) -> np.ndarray:
+    """Encode a float depth map to uint16 with range [0, 65535].
+
+    Applies the standard 180° flip and optional NEAREST resize.
+
+    Args:
+        depth: (H, W, 1) float32 in [0, 1] (MuJoCo convention).
+        resize_to: if given, NEAREST-resize to this square size.
+    Returns:
+        (H, W, 1) uint16 array.
+    """
+    d = np.ascontiguousarray(depth.squeeze(-1)[::-1, ::-1])
+    if resize_to is not None and d.shape != (resize_to, resize_to):
+        d = image_tools.resize_with_pad(d, resize_to, resize_to, method=Image.NEAREST)[0]
+    return np.clip(d * 65535, 0, 65535).astype(np.uint16)[..., np.newaxis]
+
+
+def panoptic_depth_to_old_rgb(
+    seg_panoptic: np.ndarray,
+    depth_u16: np.ndarray,
+) -> np.ndarray:
+    """Reconstruct the encode_seg_depth_to_rgb output from the new storage format.
+
+    R = 0  (LIBERO instance IDs are < 256, so id >> 8 was always 0)
+    G = instance_id  (channel 1 of seg_panoptic)
+    B = depth_u16 // 257  (approximate inverse of floor(d_float * 255); ±1 error)
+
+    Args:
+        seg_panoptic: (H, W, 2) uint8, channel 0 = class, channel 1 = instance.
+        depth_u16: (H, W, 1) uint16.
+    Returns:
+        (H, W, 3) uint8 array matching the old encoding.
+    """
+    r = np.zeros(seg_panoptic.shape[:2], dtype=np.uint8)
+    g = seg_panoptic[..., 1]
+    b = (depth_u16.squeeze(-1).astype(np.uint32) // 257).astype(np.uint8)
+    return np.stack([r, g, b], axis=-1)

@@ -59,5 +59,6 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 - Any new features are documented in README.md
 
 ### Workflow
+- Run all code inside podman environments
 - Adopt test-driven development practices: new features and edge cases are covered.
 - Prefer running single tests, and not the whole test suite, for performance

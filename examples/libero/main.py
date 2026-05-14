@@ -94,7 +94,9 @@ def eval_libero(args: Args) -> None:
 
         # Initialize LIBERO environment and task description
         camera_segmentations = args.seg_type if args.use_segmentation else None
-        env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed, camera_segmentations)
+        env, task_description = _get_libero_env(
+            task, LIBERO_ENV_RESOLUTION, args.seed, camera_segmentations, camera_depths=args.use_segmentation
+        )
 
         # Start episodes
         task_episodes, task_successes = 0, 0
@@ -103,7 +105,6 @@ def eval_libero(args: Args) -> None:
 
             # Reset environment
             env.reset()
-            palette = _seg.build_palette(env, args.neutralize_robot) if args.use_segmentation else None
             action_plan = collections.deque()
 
             # Set initial states
@@ -126,8 +127,8 @@ def eval_libero(args: Args) -> None:
                     if args.use_segmentation:
                         agent_seg = obs[f"agentview_segmentation_{args.seg_type}"]
                         wrist_seg = obs[f"robot0_eye_in_hand_segmentation_{args.seg_type}"]
-                        img = _seg.encode_seg_to_rgb(agent_seg, palette, resize_to=args.resize_size)
-                        wrist_img = _seg.encode_seg_to_rgb(wrist_seg, palette, resize_to=args.resize_size)
+                        img = _seg.encode_seg_depth_to_rgb(agent_seg, obs["agentview_depth"], resize_to=args.resize_size)
+                        wrist_img = _seg.encode_seg_depth_to_rgb(wrist_seg, obs["robot0_eye_in_hand_depth"], resize_to=args.resize_size)
                     else:
                         # Get preprocessed image
                         # IMPORTANT: rotate 180 degrees to match train preprocessing
@@ -205,13 +206,15 @@ def eval_libero(args: Args) -> None:
     logging.info(f"Total episodes: {total_episodes}")
 
 
-def _get_libero_env(task, resolution, seed, camera_segmentations=None):
+def _get_libero_env(task, resolution, seed, camera_segmentations=None, camera_depths=False):
     """Initializes and returns the LIBERO environment, along with the task description."""
     task_description = task.language
     task_bddl_file = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     env_args = {"bddl_file_name": task_bddl_file, "camera_heights": resolution, "camera_widths": resolution}
     if camera_segmentations is not None:
         env_args["camera_segmentations"] = camera_segmentations
+    if camera_depths:
+        env_args["camera_depths"] = True
     env = OffScreenRenderEnv(**env_args)
     env.seed(seed)  # IMPORTANT: seed seems to affect object positions even when using fixed initial state
     return env, task_description

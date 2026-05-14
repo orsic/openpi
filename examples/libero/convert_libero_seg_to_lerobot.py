@@ -71,9 +71,8 @@ def _fix_libero_paths(xml_str: str) -> str:
 @dataclasses.dataclass
 class Args:
     hdf5_dir: pathlib.Path
-    repo_id: str = "local/libero_seg"
+    repo_id: str = "local/libero_seg_depth"
     seg_type: str = "instance"  # "instance" or "class"
-    neutralize_robot: bool = False
     render_size: int = 256  # MuJoCo render size; matches LIBERO demos.
     resize_size: int = 224  # Final stored resolution; matches the model input.
     fps: int = 10
@@ -116,7 +115,6 @@ def _replay_demo(
     env: OffScreenRenderEnv,
     demo_grp: h5py.Group,
     *,
-    palette: np.ndarray,
     seg_type: str,
     resize_size: int,
     divergence_warn: float,
@@ -141,10 +139,12 @@ def _replay_demo(
         if j >= _CAP_FRAMES:
             agent_seg = obs[f"agentview_segmentation_{seg_type}"]
             wrist_seg = obs[f"robot0_eye_in_hand_segmentation_{seg_type}"]
+            agent_depth = obs["agentview_depth"]
+            wrist_depth = obs["robot0_eye_in_hand_depth"]
             dataset.add_frame(
                 {
-                    "image": _seg.encode_seg_to_rgb(agent_seg, palette, resize_to=resize_size),
-                    "wrist_image": _seg.encode_seg_to_rgb(wrist_seg, palette, resize_to=resize_size),
+                    "image": _seg.encode_seg_depth_to_rgb(agent_seg, agent_depth, resize_to=resize_size),
+                    "wrist_image": _seg.encode_seg_depth_to_rgb(wrist_seg, wrist_depth, resize_to=resize_size),
                     "state": _build_state(obs),
                     "actions": action,
                     "task": task_str,
@@ -182,12 +182,10 @@ def _convert_hdf5(
             camera_heights=args.render_size,
             camera_widths=args.render_size,
             camera_segmentations=args.seg_type,
+            camera_depths=True,
         )
         try:
-            # Build palette once from the first reset; instances_to_ids is BDDL-derived
-            # and stable for this task.
             env.reset()
-            palette = _seg.build_palette(env, args.neutralize_robot)
 
             demo_keys = sorted(f["data"].keys(), key=lambda k: int(k.split("_")[-1]))
             if args.max_demos_per_task is not None:
@@ -199,7 +197,6 @@ def _convert_hdf5(
                 wrote = _replay_demo(
                     env,
                     f["data"][demo_key],
-                    palette=palette,
                     seg_type=args.seg_type,
                     resize_size=args.resize_size,
                     divergence_warn=args.divergence_warn,
