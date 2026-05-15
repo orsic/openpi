@@ -68,8 +68,8 @@ of raw RGB. The dataset stores raw instance/class IDs and uint16 depth; the
 training pipeline reconstructs the policy's image input on the fly. At eval
 time `main.py --use-segmentation` applies the same encoding live from the sim.
 
-All four steps run inside podman. Steps 1 and 2 use the `libero` runtime image
-(MuJoCo); steps 3 and 4 use the `openpi_server` image (JAX/training).
+All four steps run inside podman. Steps 1–3 use the `openpi_server` image (has
+lerobot + JAX); step 4 uses the `libero` image (MuJoCo eval).
 
 Prerequisites:
 
@@ -89,11 +89,8 @@ You need the raw LIBERO `.hdf5` demos (downloadable via
 symlinked at `/libero_hdf5`.
 
 ```bash
-podman compose -f scripts/podman/libero-compose.yml run --rm runtime \
-    python examples/libero/convert_libero_seg_to_lerobot.py \
-    --hdf5-dir /libero_hdf5 \
-    --repo-id local/libero_panoptic_depth \
-    --resize-size 224
+CONVERT_ARGS="--hdf5-dir /libero_hdf5 --repo-id local/libero_panoptic_depth --resize-size 224" \
+podman compose -f scripts/podman/train-compose.yml run --rm convert
 ```
 
 ### 2. Compute normalization statistics

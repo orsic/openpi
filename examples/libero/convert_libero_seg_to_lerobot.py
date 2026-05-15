@@ -36,6 +36,7 @@ import shutil
 import h5py
 from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 from libero.libero.utils.utils import postprocess_model_xml
@@ -80,8 +81,11 @@ class Args:
     resize_size: int = 224  # Final stored resolution; matches the model input.
     fps: int = 10
     overwrite: bool = False  # If True, delete any existing dataset at repo_id.
+    resume: bool = False  # If True, skip already-persisted episodes and continue.
     divergence_warn: float = 0.05  # Warn if state replay diverges by this much.
     max_demos_per_task: int | None = None  # Cap demos per .hdf5 (None = all).
+    num_shards: int = 1  # Total parallel shards; repo becomes {repo_id}_shardN when >1.
+    shard_index: int = 0  # This shard's 0-based index.
 
 
 def _quat2axisangle(quat: np.ndarray) -> np.ndarray:
@@ -173,11 +177,45 @@ def _replay_demo(
     return written
 
 
+def _reopen_for_append(repo_id: str, fps: int) -> LeRobotDataset:
+    """Reconstruct a writable LeRobotDataset from an existing partial write.
+
+    Mirrors LeRobotDataset.create() but loads metadata from disk instead of
+    creating a fresh directory (which would fail with exist_ok=False).
+    """
+    from lerobot.common.datasets.video_utils import get_safe_default_codec
+
+    meta = LeRobotDatasetMetadata(repo_id)
+    obj = LeRobotDataset.__new__(LeRobotDataset)
+    obj.meta = meta
+    obj.repo_id = meta.repo_id
+    obj.root = meta.root
+    obj.revision = None
+    obj.tolerance_s = 1e-4
+    obj.image_writer = None
+    obj.episode_buffer = obj.create_episode_buffer()
+    obj.episodes = None
+    obj.hf_dataset = obj.create_hf_dataset()
+    obj.image_transforms = None
+    obj.delta_timestamps = None
+    obj.delta_indices = None
+    obj.episode_data_index = None
+    obj.video_backend = get_safe_default_codec()
+    return obj
+
+
+def _count_demos(hdf5_path: pathlib.Path, max_demos: int | None) -> int:
+    with h5py.File(hdf5_path, "r") as f:
+        n = len(f["data"].keys())
+    return min(n, max_demos) if max_demos is not None else n
+
+
 def _convert_hdf5(
     hdf5_path: pathlib.Path,
     *,
     args: Args,
     dataset: LeRobotDataset,
+    skip_demos: int = 0,
 ) -> tuple[int, int]:
     """Convert one .hdf5 → frames in dataset. Returns (num_demos, num_frames)."""
     with h5py.File(hdf5_path, "r") as f:
@@ -200,6 +238,7 @@ def _convert_hdf5(
             demo_keys = sorted(f["data"].keys(), key=lambda k: int(k.split("_")[-1]))
             if args.max_demos_per_task is not None:
                 demo_keys = demo_keys[: args.max_demos_per_task]
+            demo_keys = demo_keys[skip_demos:]
 
             num_demos = 0
             num_frames = 0
@@ -230,33 +269,61 @@ def main(args: Args) -> None:
         raise FileNotFoundError(f"No .hdf5 files found under {args.hdf5_dir}")
     logging.info(f"Found {len(hdf5_paths)} .hdf5 files under {args.hdf5_dir}")
 
-    output_path = HF_LEROBOT_HOME / args.repo_id
+    if args.num_shards > 1:
+        hdf5_paths = hdf5_paths[args.shard_index :: args.num_shards]
+        repo_id = f"{args.repo_id}_shard{args.shard_index}"
+        logging.info(f"Shard {args.shard_index}/{args.num_shards}: {len(hdf5_paths)} files → {repo_id}")
+    else:
+        repo_id = args.repo_id
+
+    output_path = HF_LEROBOT_HOME / repo_id
     if output_path.exists():
-        if not args.overwrite:
-            raise FileExistsError(f"{output_path} exists. Pass --overwrite to replace it.")
-        shutil.rmtree(output_path)
+        if args.resume:
+            pass  # handled below
+        elif not args.overwrite:
+            raise FileExistsError(
+                f"{output_path} exists. Pass --overwrite to replace it or --resume to continue."
+            )
+        else:
+            shutil.rmtree(output_path)
 
     H = W = args.resize_size
-    dataset = LeRobotDataset.create(
-        repo_id=args.repo_id,
-        robot_type="panda",
-        fps=args.fps,
-        features={
-            "agent_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
-            "wrist_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
-            "agent_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
-            "wrist_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
-            "state": {"dtype": "float32", "shape": (8,), "names": ["state"]},
-            "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
-        },
-    )
+    if args.resume and output_path.exists():
+        dataset = _reopen_for_append(repo_id, args.fps)
+        episodes_done = dataset.meta.total_episodes
+        logging.info(f"Resuming: {episodes_done} episodes already persisted, skipping first {episodes_done} demos")
+    else:
+        episodes_done = 0
+        dataset = LeRobotDataset.create(
+            repo_id=repo_id,
+            robot_type="panda",
+            fps=args.fps,
+            features={
+                "agent_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
+                "wrist_seg": {"dtype": "uint8", "shape": (H, W, 2), "names": ["height", "width", "channel"]},
+                "agent_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
+                "wrist_depth": {"dtype": "uint16", "shape": (H, W, 1), "names": ["height", "width", "channel"]},
+                "state": {"dtype": "float32", "shape": (8,), "names": ["state"]},
+                "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
+            },
+        )
 
+    # Skip demos already persisted when resuming.
+    skipped_globally = 0
     total_demos = 0
     total_frames = 0
     for hdf5_path in hdf5_paths:
+        n_in_file = _count_demos(hdf5_path, args.max_demos_per_task)
+        file_skip = max(0, min(episodes_done - skipped_globally, n_in_file))
+        skipped_globally += file_skip
+        if file_skip == n_in_file:
+            logging.info(f"Skipping {hdf5_path.name} ({n_in_file} demos already done)")
+            continue
+        if file_skip:
+            logging.info(f"Partial skip in {hdf5_path.name}: skipping first {file_skip} demos")
         logging.info(f"Replaying {hdf5_path}")
         try:
-            d, fr = _convert_hdf5(hdf5_path, args=args, dataset=dataset)
+            d, fr = _convert_hdf5(hdf5_path, args=args, dataset=dataset, skip_demos=file_skip)
         except Exception as e:
             logging.error(f"Failed on {hdf5_path}: {e}")
             continue

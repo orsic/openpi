@@ -28,7 +28,8 @@ services:
     init: true
     tty: true
     network_mode: host
-    shm_size: 2g
+    shm_size: ${SHM:-8g}
+    mem_limit: ${MEM:-224g}
     volumes:
       - $PWD:/app
       - ${OPENPI_DATA_HOME:-~/.cache/openpi}:/openpi_assets
@@ -53,6 +54,8 @@ services:
     init: true
     tty: true
     network_mode: host
+    shm_size: ${SHM:-8g}
+    mem_limit: ${MEM:-224g}
     # label=disable avoids SELinux denials on volume mounts (Fedora/RHEL hosts).
     # security_opt:
     #   - label=disable
