@@ -118,6 +118,19 @@ def _build_state(obs: dict) -> np.ndarray:
     ).astype(np.float32)
 
 
+def _drop_in_memory_accumulators(dataset: LeRobotDataset) -> None:
+    """Drop in-memory copies of episode data that LeRobot keeps but we don't need.
+
+    LeRobot's `_save_episode_table` concatenates each episode into `hf_dataset`
+    (~85 MB/episode for our 224x224 image features), and `meta.save_episode`
+    keeps per-episode stats in `meta.episodes_stats` (~12.5 MB/episode for
+    per-pixel arrays). Both are already persisted to disk; the running
+    aggregate `meta.stats` is the only thing we actually need across episodes.
+    """
+    dataset.hf_dataset = dataset.create_hf_dataset()
+    dataset.meta.episodes_stats.clear()
+
+
 def _replay_demo(
     env: OffScreenRenderEnv,
     demo_grp: h5py.Group,
@@ -253,6 +266,7 @@ def _convert_hdf5(
                 )
                 if wrote > 0:
                     dataset.save_episode()
+                    _drop_in_memory_accumulators(dataset)
                     num_demos += 1
                     num_frames += wrote
         finally:
@@ -290,6 +304,9 @@ def main(args: Args) -> None:
     H = W = args.resize_size
     if args.resume and output_path.exists():
         dataset = _reopen_for_append(repo_id, args.fps)
+        # load_metadata pulls all existing episodes_stats into RAM (~12.5 MB
+        # per episode). meta.stats is already the aggregate, so drop the rest.
+        _drop_in_memory_accumulators(dataset)
         episodes_done = dataset.meta.total_episodes
         logging.info(f"Resuming: {episodes_done} episodes already persisted, skipping first {episodes_done} demos")
     else:
