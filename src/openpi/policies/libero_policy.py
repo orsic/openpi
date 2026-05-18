@@ -101,8 +101,10 @@ class LiberoPanopticDepthToRGB(transforms.DataTransformFn):
 
 def _panoptic_depth_to_old_rgb(seg_panoptic: np.ndarray, depth_u16: np.ndarray) -> np.ndarray:
     """(H,W,2) uint8 + (H,W,1) uint16 -> (H,W,3) uint8 matching the old encoding."""
+    seg_panoptic = np.asarray(seg_panoptic)
+    depth_u16 = np.asarray(depth_u16)
     r = np.zeros(seg_panoptic.shape[:2], dtype=np.uint8)
-    g = seg_panoptic[..., 1]
+    g = seg_panoptic[..., 1].astype(np.uint8)
     b = (depth_u16.squeeze(-1).astype(np.uint32) // 257).astype(np.uint8)
     return np.stack([r, g, b], axis=-1)
 

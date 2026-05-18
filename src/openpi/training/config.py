@@ -91,6 +91,11 @@ class DataConfig:
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
+    # If true, use FastLeRobotDataset (direct parquet reads via pyarrow buffer trick)
+    # instead of lerobot.LeRobotDataset. Eliminates the ~270ms/sample HF-datasets
+    # nested-list overhead; pair with --num-workers >= 8 for best throughput.
+    use_fast_dataset: bool = False
+
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
     # Action space for DROID dataset.
@@ -359,6 +364,7 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            use_fast_dataset=self.panoptic_depth_compat,
         )
 
 

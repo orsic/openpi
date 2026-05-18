@@ -5,14 +5,18 @@ will compute the mean and standard deviation of the data in the dataset and save
 to the config assets directory.
 """
 
+import json
+from collections.abc import Iterator
+
 import numpy as np
+import pyarrow.parquet as pq
 import tqdm
 
-import openpi.models.model as _model
 import openpi.shared.normalize as normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as transforms
+from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 
 
 class RemoveStrings(transforms.DataTransformFn):
@@ -22,38 +26,60 @@ class RemoveStrings(transforms.DataTransformFn):
 
 def create_torch_dataloader(
     data_config: _config.DataConfig,
-    action_horizon: int,
     batch_size: int,
-    model_config: _model.BaseModelConfig,
-    num_workers: int,
     max_frames: int | None = None,
-) -> tuple[_data_loader.Dataset, int]:
+) -> tuple[Iterator, int]:
+    """Read state+actions directly from LeRobot parquets, bypassing transforms.
+
+    LeRobot's load_dataset materialises the full nested-list Arrow cache for every
+    column (including 224x224 seg/depth arrays), which takes >24h on this dataset.
+    We only need state and actions — two fixed_size_list<float> columns that read in
+    seconds. RunningStats.update reshapes to (-1, last_dim) so per-frame (B,7) and
+    chunked (B,10,7) produce identical (7,) statistics.
+    """
     if data_config.repo_id is None:
         raise ValueError("Data config must have a repo_id")
-    dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
-    dataset = _data_loader.TransformedDataset(
-        dataset,
-        [
-            *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
-            # Remove strings since they are not supported by JAX and are not needed to compute norm stats.
-            RemoveStrings(),
-        ],
-    )
-    if max_frames is not None and max_frames < len(dataset):
-        num_batches = max_frames // batch_size
-        shuffle = True
-    else:
-        num_batches = len(dataset) // batch_size
-        shuffle = False
-    data_loader = _data_loader.TorchDataLoader(
-        dataset,
-        local_batch_size=batch_size,
-        num_workers=num_workers,
-        shuffle=shuffle,
-        num_batches=num_batches,
-    )
-    return data_loader, num_batches
+    data_dir = HF_LEROBOT_HOME / data_config.repo_id / "data"
+    parquet_files = sorted(data_dir.glob("chunk-*/*.parquet"))
+    if not parquet_files:
+        raise FileNotFoundError(f"No parquet files found under {data_dir}")
+
+    info = json.loads((HF_LEROBOT_HOME / data_config.repo_id / "meta" / "info.json").read_text())
+    total_frames = info["total_frames"]
+    if max_frames is not None:
+        total_frames = min(total_frames, max_frames)
+    num_batches = total_frames // batch_size
+
+    def _iter() -> Iterator[dict]:
+        frames_left = total_frames
+        buf_state: list[np.ndarray] = []
+        buf_actions: list[np.ndarray] = []
+        buf_len = 0
+
+        for path in parquet_files:
+            if frames_left <= 0:
+                break
+            table = pq.read_table(path, columns=["state", "actions"])
+            if frames_left < len(table):
+                table = table.slice(0, frames_left)
+            s = np.array(table.column("state").to_pylist(), dtype=np.float32)
+            a = np.array(table.column("actions").to_pylist(), dtype=np.float32)
+            buf_state.append(s)
+            buf_actions.append(a)
+            buf_len += len(s)
+            frames_left -= len(s)
+
+            while buf_len >= batch_size:
+                all_s = np.concatenate(buf_state)
+                all_a = np.concatenate(buf_actions)
+                yield {"state": all_s[:batch_size], "actions": all_a[:batch_size]}
+                remainder_s = all_s[batch_size:]
+                remainder_a = all_a[batch_size:]
+                buf_state = [remainder_s] if len(remainder_s) else []
+                buf_actions = [remainder_a] if len(remainder_a) else []
+                buf_len = len(remainder_s)
+
+    return _iter(), num_batches
 
 
 def create_rlds_dataloader(
@@ -94,7 +120,7 @@ def main(config: _config.TrainConfig, max_frames: int | None = None):
         )
     else:
         data_loader, num_batches = create_torch_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, config.model, config.num_workers, max_frames
+            data_config, config.batch_size, max_frames
         )
 
     keys = ["state", "actions"]

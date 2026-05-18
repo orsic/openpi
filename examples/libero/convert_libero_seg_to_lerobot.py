@@ -34,6 +34,8 @@ import re
 import shutil
 
 import h5py
+import lerobot.common.datasets.lerobot_dataset as _lerobot_dataset_module
+from lerobot.common.datasets.compute_stats import get_feature_stats
 from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
@@ -44,6 +46,38 @@ import numpy as np
 import segmentation as _seg
 import tqdm
 import tyro
+
+
+def _compute_episode_stats_scalar(
+    episode_data: dict, features: dict
+) -> dict:
+    """Replacement for LeRobot's compute_episode_stats that avoids per-pixel stats.
+
+    LeRobot's default reducer applies axis=0 to (T, H, W, C) arrays, producing
+    (H, W, C) stats per episode — ~12 MB/episode for our seg+depth fields and
+    ~51 GB total for episodes_stats.jsonl. We only need accurate stats for
+    low-dim features (state, actions); image-like fields get scalar stubs.
+    """
+    ep_stats = {}
+    for key, data in episode_data.items():
+        if features[key]["dtype"] == "string":
+            continue
+        if features[key]["dtype"] in ("image", "video") or (
+            isinstance(data, np.ndarray) and data.ndim > 2
+        ):
+            ep_stats[key] = {
+                "min": np.array([0.0]),
+                "max": np.array([0.0]),
+                "mean": np.array([0.0]),
+                "std": np.array([0.0]),
+                "count": np.array([len(data)]),
+            }
+        else:
+            ep_stats[key] = get_feature_stats(data, axis=0, keepdims=(data.ndim == 1))
+    return ep_stats
+
+
+_lerobot_dataset_module.compute_episode_stats = _compute_episode_stats_scalar
 
 
 # Frames to drop at the start of each demo: LIBERO's force sensor needs a few

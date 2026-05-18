@@ -6,6 +6,10 @@
 #   export CONVERT_ARGS="--hdf5-dir /libero_hdf5 --repo-id local/libero_seg --resize-size 224"
 #   podman compose -f scripts/podman/train-compose.yml run --rm convert
 #
+# Merge sharded datasets (after parallel conversion with --num-shards / --shard-index):
+#   export MERGE_ARGS="--base-repo-id local/libero_seg --num-shards 4 --overwrite"
+#   podman compose -f scripts/podman/train-compose.yml run --rm merge
+#
 # Compute norm stats:
 #   export TRAIN_SCRIPT=scripts/compute_norm_stats.py
 #   export TRAIN_ARGS="pi05_libero --data.repo-id=local/libero_seg"
@@ -71,3 +75,19 @@ services:
     devices:
       - nvidia.com/gpu=all
     command: ["/bin/bash", "-c", "python examples/libero/convert_libero_seg_to_lerobot.py $CONVERT_ARGS"]
+
+  merge:
+    image: localhost/libero_convert
+    build:
+      context: ../..
+      dockerfile: examples/libero/Dockerfile.convert
+    pull_policy: build
+    init: true
+    network_mode: host
+    mem_limit: ${MEM:-224g}
+    volumes:
+      - $PWD:/app
+      - ${HF_LEROBOT_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+    environment:
+      - MERGE_ARGS
+    command: ["/bin/bash", "-c", "python examples/libero/merge_lerobot_shards.py $MERGE_ARGS"]

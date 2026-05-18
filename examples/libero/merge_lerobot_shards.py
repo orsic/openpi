@@ -19,12 +19,20 @@ import dataclasses
 import json
 import logging
 import pathlib
+import re
 import shutil
+from typing import TextIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import tyro
 from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
+
+# Matches the top-level "episode_index": K field in an episodes_stats.jsonl
+# line. We patch this without parsing the whole record (records can be MBs of
+# nested per-pixel image stats — parsing them into Python lists blows up RAM
+# by ~10x and OOMs the merge across many shards).
+_EP_INDEX_RE = re.compile(r'"episode_index"\s*:\s*(-?\d+)')
 
 
 @dataclasses.dataclass
@@ -41,6 +49,30 @@ def _read_jsonl(path: pathlib.Path) -> list[dict]:
 
 def _write_jsonl(path: pathlib.Path, records: list[dict]) -> None:
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+
+def _scan_stats_lines(path: pathlib.Path) -> dict[int, str]:
+    """Map old episode_index → raw jsonl line. Keeps records as strings to
+    avoid inflating 220MB-per-shard nested JSON into multi-GB Python lists.
+    Returns {} if the file does not exist (e.g. after disk cleanup)."""
+    if not path.exists():
+        return {}
+    by_old: dict[int, str] = {}
+    with path.open() as f:
+        for line in f:
+            stripped = line.rstrip("\n")
+            if not stripped.strip():
+                continue
+            m = _EP_INDEX_RE.search(stripped)
+            if m is None:
+                continue
+            by_old[int(m.group(1))] = stripped
+    return by_old
+
+
+def _write_stats_line(out: TextIO, raw_line: str, new_episode_index: int) -> None:
+    out.write(_EP_INDEX_RE.sub(f'"episode_index": {new_episode_index}', raw_line, count=1))
+    out.write("\n")
 
 
 def _copy_episode(
@@ -112,43 +144,40 @@ def main(args: Args) -> None:
     global_ep = 0
     global_frame = 0
     merged_episodes: list[dict] = []
-    merged_stats: list[dict] = []
 
-    for shard_idx, (shard_root, task_remap) in enumerate(zip(shard_roots, shard_task_remaps)):
-        shard_episodes = sorted(
-            _read_jsonl(shard_root / "meta/episodes.jsonl"),
-            key=lambda e: e["episode_index"],
-        )
-        stats_by_old_ep = {
-            e["episode_index"]: e for e in _read_jsonl(shard_root / "meta/episodes_stats.jsonl")
-        }
-        shard_info = json.loads((shard_root / "meta/info.json").read_text())
-        ep_per_chunk: int = shard_info["chunks_size"]
+    stats_out_path = out_root / "meta/episodes_stats.jsonl"
+    with stats_out_path.open("w") as stats_out:
+        for shard_idx, (shard_root, task_remap) in enumerate(zip(shard_roots, shard_task_remaps)):
+            shard_episodes = sorted(
+                _read_jsonl(shard_root / "meta/episodes.jsonl"),
+                key=lambda e: e["episode_index"],
+            )
+            stats_by_old_ep = _scan_stats_lines(shard_root / "meta/episodes_stats.jsonl")
+            shard_info = json.loads((shard_root / "meta/info.json").read_text())
+            ep_per_chunk: int = shard_info["chunks_size"]
 
-        for ep in shard_episodes:
-            old_ep_idx: int = ep["episode_index"]
-            old_chunk = old_ep_idx // ep_per_chunk
-            src = shard_root / "data" / f"chunk-{old_chunk:03d}" / f"episode_{old_ep_idx:06d}.parquet"
+            for ep in shard_episodes:
+                old_ep_idx: int = ep["episode_index"]
+                old_chunk = old_ep_idx // ep_per_chunk
+                src = shard_root / "data" / f"chunk-{old_chunk:03d}" / f"episode_{old_ep_idx:06d}.parquet"
 
-            new_chunk = global_ep // chunks_size
-            dst = out_root / "data" / f"chunk-{new_chunk:03d}" / f"episode_{global_ep:06d}.parquet"
+                new_chunk = global_ep // chunks_size
+                dst = out_root / "data" / f"chunk-{new_chunk:03d}" / f"episode_{global_ep:06d}.parquet"
 
-            n_frames = _copy_episode(src, dst, global_ep, global_frame, task_remap)
+                n_frames = _copy_episode(src, dst, global_ep, global_frame, task_remap)
 
-            merged_episodes.append({"episode_index": global_ep, "tasks": ep["tasks"], "length": ep["length"]})
-            if old_ep_idx in stats_by_old_ep:
-                s = dict(stats_by_old_ep[old_ep_idx])
-                s["episode_index"] = global_ep
-                merged_stats.append(s)
+                merged_episodes.append({"episode_index": global_ep, "tasks": ep["tasks"], "length": ep["length"]})
+                if old_ep_idx in stats_by_old_ep:
+                    _write_stats_line(stats_out, stats_by_old_ep[old_ep_idx], global_ep)
 
-            global_frame += n_frames
-            global_ep += 1
+                global_frame += n_frames
+                global_ep += 1
 
-        logging.info(f"Shard {shard_idx}: merged {len(shard_episodes)} episodes")
+            del stats_by_old_ep
+            logging.info(f"Shard {shard_idx}: merged {len(shard_episodes)} episodes")
 
     # Write metadata
     _write_jsonl(out_root / "meta/episodes.jsonl", merged_episodes)
-    _write_jsonl(out_root / "meta/episodes_stats.jsonl", merged_stats)
     _write_jsonl(
         out_root / "meta/tasks.jsonl",
         [{"task_index": idx, "task": task} for task, idx in unified_tasks.items()],

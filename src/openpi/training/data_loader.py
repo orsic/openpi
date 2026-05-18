@@ -1,14 +1,19 @@
 from collections.abc import Iterator, Sequence
+import json
 import logging
 import multiprocessing
 import os
+import pathlib
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
+import openpi.training._lerobot_compat  # noqa: F401 — must precede lerobot imports
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 import numpy as np
+import pyarrow.parquet as pq
 import torch
 
 import openpi.models.model as _model
@@ -127,28 +132,188 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def _load_tasks(repo_id: str) -> dict[int, str]:
+    root = pathlib.Path(HF_LEROBOT_HOME) / repo_id
+    tasks: dict[int, str] = {}
+    for line in (root / "meta/tasks.jsonl").read_text().splitlines():
+        if line.strip():
+            t = json.loads(line)
+            tasks[t["task_index"]] = t["task"]
+    return tasks
+
+
+class FastLeRobotDataset(torch.utils.data.Dataset):
+    """Direct-parquet dataset that bypasses HF datasets' slow nested-list materialization.
+
+    Uses the pyarrow buffer trick to extract (H,W,C) uint8/uint16 arrays in ~0.05ms
+    instead of ~270ms via HF datasets.  Maintains a single-episode parquet cache;
+    pair with EpisodeBatchSampler so consecutive __getitem__ calls hit the same episode.
+    """
+
+    def __init__(self, repo_id: str, action_horizon: int, tasks: dict[int, str]) -> None:
+        root = pathlib.Path(HF_LEROBOT_HOME) / repo_id
+        info = json.loads((root / "meta/info.json").read_text())
+        episodes = [
+            json.loads(line)
+            for line in (root / "meta/episodes.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+
+        self._root = root
+        self._action_horizon = action_horizon
+        self._tasks = tasks
+        self._chunks_size: int = info["chunks_size"]
+        self._features: dict[str, dict] = info["features"]
+
+        # Build index: global_idx -> (episode_index, local_frame).
+        # Only frames with a complete action sequence are included.
+        self._index: list[tuple[int, int]] = []
+        self._episode_frame_counts: list[int] = []
+        for ep in episodes:
+            ep_idx: int = ep["episode_index"]
+            length: int = ep["length"]
+            valid = max(0, length - action_horizon + 1)
+            self._episode_frame_counts.append(valid)
+            for f in range(valid):
+                self._index.append((ep_idx, f))
+
+        # Single-episode cache: replaced on episode miss.
+        self._cached_ep: int | None = None
+        self._cached_data: dict[str, np.ndarray | list] = {}
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    @property
+    def episode_frame_counts(self) -> list[int]:
+        return self._episode_frame_counts
+
+    def _load_episode(self, ep_idx: int) -> dict[str, np.ndarray | list]:
+        chunk = ep_idx // self._chunks_size
+        path = self._root / "data" / f"chunk-{chunk:03d}" / f"episode_{ep_idx:06d}.parquet"
+        table = pq.read_table(path)
+        n = len(table)
+        result: dict[str, np.ndarray | list] = {}
+
+        for col_name in table.schema.names:
+            feat = self._features.get(col_name)
+            if feat is None:
+                continue
+            dtype_str: str = feat["dtype"]
+            shape: list[int] = feat.get("shape", [])
+
+            if dtype_str in ("uint8", "uint16") and len(shape) >= 2:
+                # Navigate pyarrow nested lists to the primitive buffer — zero-copy.
+                # HF datasets registers Array3DExtensionType which wraps the ListArray
+                # in an ArrayExtensionArray; unwrap via .storage before navigating .values.
+                col = table.column(col_name).combine_chunks()
+                arr = col.storage if hasattr(col, "storage") else col
+                for _ in range(len(shape)):
+                    arr = arr.values
+                buf = arr.buffers()[1]
+                flat = np.frombuffer(buf, dtype=np.dtype(dtype_str))[arr.offset: arr.offset + len(arr)]
+                result[col_name] = flat.reshape(n, *shape)
+            elif dtype_str in ("float32", "float64", "int64", "int32"):
+                raw = table.column(col_name).to_pylist()
+                # shape=[1] columns come back as [[v], [v], ...] from fixed_size_list
+                if shape == [1] and raw and isinstance(raw[0], list):
+                    result[col_name] = [x[0] for x in raw]
+                else:
+                    result[col_name] = np.array(raw, dtype=np.dtype(dtype_str))
+
+        return result
+
+    def __getitem__(self, idx: int) -> dict:
+        ep_idx, local_f = self._index[idx]
+
+        if self._cached_ep != ep_idx:
+            self._cached_data = self._load_episode(ep_idx)
+            self._cached_ep = ep_idx
+
+        data = self._cached_data
+        sample: dict = {
+            "state": data["state"][local_f],
+            "actions": data["actions"][local_f: local_f + self._action_horizon],
+        }
+
+        # Large image-like columns
+        for col_name in ("agent_seg", "wrist_seg", "agent_depth", "wrist_depth"):
+            if col_name in data:
+                sample[col_name] = data[col_name][local_f]
+
+        # Task index for PromptFromLeRobotTask
+        if "task_index" in data:
+            ti = data["task_index"]
+            sample["task_index"] = ti[local_f] if isinstance(ti, list) else int(ti[local_f])
+
+        return sample
+
+
+class EpisodeBatchSampler(torch.utils.data.Sampler):
+    """Yields frame indices in episode-sequential order for parquet-cache locality.
+
+    Episode order is shuffled each epoch; frames within each episode are sequential.
+    With FastLeRobotDataset's single-episode cache, each worker loads each parquet
+    once per episode rather than once per frame.
+    """
+
+    def __init__(self, episode_frame_counts: list[int], shuffle: bool = True, seed: int = 0) -> None:
+        self._counts = episode_frame_counts
+        self._shuffle = shuffle
+        self._seed = seed
+        self._epoch = 0
+        offsets: list[int] = [0]
+        for c in episode_frame_counts:
+            offsets.append(offsets[-1] + c)
+        self._offsets = offsets
+
+    def __len__(self) -> int:
+        return self._offsets[-1]
+
+    def __iter__(self):
+        ep_order = np.arange(len(self._counts))
+        if self._shuffle:
+            rng = np.random.default_rng(self._seed + self._epoch)
+            rng.shuffle(ep_order)
+            self._epoch += 1
+        for ep in ep_order:
+            base = self._offsets[ep]
+            for f in range(self._counts[ep]):
+                yield base + f
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
-) -> Dataset:
-    """Create a dataset for training."""
+) -> tuple[Dataset, "EpisodeBatchSampler | None"]:
+    """Create a dataset for training.
+
+    Returns (dataset, sampler) where sampler is an EpisodeBatchSampler when
+    use_fast_dataset is True (for episode-sequential access), or None otherwise.
+    """
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
-        return FakeDataset(model_config, num_samples=1024)
+        return FakeDataset(model_config, num_samples=1024), None
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
-        data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
-    )
-
-    if data_config.prompt_from_task:
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
-
-    return dataset
+    if data_config.use_fast_dataset:
+        tasks = _load_tasks(repo_id) if data_config.prompt_from_task else {}
+        fast_ds = FastLeRobotDataset(repo_id, action_horizon, tasks)
+        dataset: Dataset = fast_ds
+        if data_config.prompt_from_task:
+            dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(tasks)])
+        return dataset, fast_ds
+    else:
+        dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+        dataset = lerobot_dataset.LeRobotDataset(
+            data_config.repo_id,
+            delta_timestamps={
+                key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            },
+        )
+        if data_config.prompt_from_task:
+            dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+        return dataset, None
 
 
 def create_rlds_dataset(
@@ -299,7 +464,7 @@ def create_torch_data_loader(
             execute in the main process.
         seed: The seed to use for shuffling the data.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    dataset, fast_ds = create_torch_dataset(data_config, action_horizon, model_config)
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -320,6 +485,9 @@ def create_torch_data_loader(
             local_batch_size = batch_size
     else:
         local_batch_size = batch_size // jax.process_count()
+        if fast_ds is not None:
+            # Episode-sequential sampler keeps the per-worker parquet cache hot.
+            sampler = EpisodeBatchSampler(fast_ds.episode_frame_counts, shuffle=shuffle, seed=seed)
 
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(

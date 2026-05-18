@@ -88,10 +88,50 @@ You need the raw LIBERO `.hdf5` demos (downloadable via
 `third_party/libero/benchmark_scripts/download_libero_datasets.py`) mounted or
 symlinked at `/libero_hdf5`.
 
+**Single process:**
+
 ```bash
 CONVERT_ARGS="--hdf5-dir /libero_hdf5 --repo-id local/libero_panoptic_depth --resize-size 224" \
 podman compose -f scripts/podman/train-compose.yml run --rm convert
 ```
+
+**Parallel (sharded) conversion** — run N workers simultaneously, each on a
+separate GPU or terminal. Each shard writes to `local/libero_panoptic_depth_shardK`:
+
+```bash
+NUM_SHARDS=4
+for i in $(seq 0 $((NUM_SHARDS - 1))); do
+  MEM=4g \
+  CONVERT_ARGS="--hdf5-dir /libero_hdf5 --repo-id local/libero_panoptic_depth \
+    --resize-size 224 --num-shards $NUM_SHARDS --shard-index $i" \
+  podman compose -f scripts/podman/train-compose.yml run -T --rm convert &
+done
+wait
+```
+
+After all shards finish, merge them into a single dataset (step 1b below).
+
+### 1b. Merge shards
+
+Renumbers episode/frame/task indices globally and writes the unified dataset
+to `~/.cache/huggingface/lerobot/local/libero_panoptic_depth`.
+
+Build the base image first if it isn't already present:
+
+```bash
+podman compose -f scripts/podman/train-compose.yml build train
+```
+
+Then merge:
+
+```bash
+MERGE_ARGS="--base-repo-id local/libero_panoptic_depth --num-shards 4 --overwrite" \
+podman compose -f scripts/podman/train-compose.yml run --rm merge
+```
+
+`--overwrite` is required when the output directory already exists (e.g. on a
+re-run). Omit it to get an error instead of silently clobbering an existing
+dataset.
 
 ### 2. Compute normalization statistics
 
