@@ -243,6 +243,30 @@ class BaseModelConfig(abc.ABC):
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
+
+        # Resolve LoRA config: prefer explicit train_config, fall back to saved metadata.pt
+        # so that `--policy.config pi05_libero` works transparently with a LoRA checkpoint.
+        lora_cfg = getattr(train_config, "lora", None)
+        if lora_cfg is None or not lora_cfg.enabled:
+            metadata_path = pathlib.Path(weight_path).parent / "metadata.pt"
+            if metadata_path.exists():
+                metadata = torch.load(metadata_path, map_location="cpu", weights_only=False)
+                lora_dict = metadata.get("config", {}).get("lora", {})
+                if lora_dict.get("enabled"):
+                    from openpi.models_pytorch.lora import LoraConfig
+                    lora_cfg = LoraConfig(
+                        enabled=True,
+                        rank=lora_dict.get("rank", 16),
+                        alpha=float(lora_dict.get("alpha", 16.0)),
+                        dropout=float(lora_dict.get("dropout", 0.0)),
+                        components=tuple(lora_dict.get("components", ("vision",))),
+                        target_modules=tuple(lora_dict.get("target_modules", ("q_proj", "k_proj", "v_proj"))),
+                    )
+
+        if lora_cfg is not None and lora_cfg.enabled:
+            from openpi.models_pytorch import lora as _lora
+            _lora.apply_lora(model, lora_cfg)
+
         safetensors.torch.load_model(model, weight_path)
         return model
 

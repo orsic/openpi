@@ -21,6 +21,10 @@
 #
 # Checkpoint directory defaults to ~/saves/openpi; override with:
 #   export CHECKPOINT_BASE_DIR=/mnt/fast_ssd/checkpoints
+#
+# Convert a JAX checkpoint to PyTorch safetensors (one-time, requires gcloud ADC):
+#   export CONVERT_CHECKPOINT_ARGS="--checkpoint_dir gs://openpi-assets/checkpoints/pi05_libero --config_name pi05_libero --output_path /checkpoints/pi05_libero_pytorch"
+#   podman compose -f scripts/podman/train-compose.yml run --rm convert_checkpoint
 
 services:
   train:
@@ -75,6 +79,22 @@ services:
     devices:
       - nvidia.com/gpu=all
     command: ["/bin/bash", "-c", "python examples/libero/convert_libero_seg_to_lerobot.py $CONVERT_ARGS"]
+
+  convert_checkpoint:
+    image: localhost/openpi_server
+    init: true
+    network_mode: host
+    mem_limit: ${MEM:-32g}
+    volumes:
+      - $PWD:/app
+      - ${CHECKPOINT_BASE_DIR:-~/saves/openpi}:/checkpoints
+      - ${OPENPI_DATA_HOME:-~/.cache/openpi}:/openpi_assets
+      # Mount gcloud config so gsutil can authenticate with `gcloud auth login` credentials.
+      - ${GCLOUD_CONFIG:-~/.config/gcloud}:/root/.config/gcloud:ro
+    environment:
+      - CONVERT_CHECKPOINT_ARGS
+      - OPENPI_DATA_HOME=/openpi_assets
+    command: ["/bin/bash", "-c", "uv run examples/convert_jax_model_to_pytorch.py $CONVERT_CHECKPOINT_ARGS"]
 
   merge:
     image: localhost/libero_convert

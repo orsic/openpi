@@ -1,6 +1,7 @@
 from typing import Literal
 
 import torch
+import torch.nn.functional as F  # noqa: N812
 from torch import nn
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
@@ -194,19 +195,28 @@ class PaliGemmaWithExpertModel(nn.Module):
                 )
 
                 batch_size = query_states.shape[0]
-                scaling = self.paligemma.language_model.layers[layer_idx].self_attn.scaling
+                layer_attn = self.paligemma.language_model.layers[layer_idx].self_attn
+                scaling = layer_attn.scaling
+                head_dim = layer_attn.head_dim
 
-                # Attention computation
-                att_output, _ = modeling_gemma.eager_attention_forward(
-                    self.paligemma.language_model.layers[layer_idx].self_attn,
+                # Expand KV for GQA (num_kv_groups > 1) before SDPA.
+                n_kv_groups = layer_attn.num_key_value_groups
+                key_states = modeling_gemma.repeat_kv(key_states, n_kv_groups)
+                value_states = modeling_gemma.repeat_kv(value_states, n_kv_groups)
+
+                # SDPA never materialises the full (B, H, S, S) softmax matrix.
+                # attn_mask must match the query dtype; the mask is float32 but Q/K/V may be bfloat16.
+                mask = attention_mask.to(query_states.dtype) if attention_mask is not None else None
+                att_output = F.scaled_dot_product_attention(
                     query_states,
                     key_states,
                     value_states,
-                    attention_mask,
-                    scaling,
+                    attn_mask=mask,
+                    dropout_p=0.0,
+                    scale=scaling,
                 )
-                # Get head_dim from the current layer, not from the model
-                head_dim = self.paligemma.language_model.layers[layer_idx].self_attn.head_dim
+                # (B, num_heads, S, head_dim) → (B, S, num_heads*head_dim)
+                att_output = att_output.transpose(1, 2).contiguous()
                 att_output = att_output.reshape(batch_size, -1, 1 * 8 * head_dim)
 
                 # Process layer outputs

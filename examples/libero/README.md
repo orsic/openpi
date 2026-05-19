@@ -165,6 +165,57 @@ podman compose -f scripts/podman/train-compose.yml run --rm train
 
 Checkpoints are written to `./checkpoints/pi05_libero_panoptic_depth_compat/`.
 
+**Alternative: LoRA fine-tuning (PyTorch, recommended for memory-constrained GPUs)**
+
+Uses the PyTorch trainer with LoRA adapters. By default only the SigLIP vision
+tower Q/K/V projections are adapted — appropriate when adapting a checkpoint
+trained on RGB to a new visual modality. All other parameters are frozen and
+consume no gradient or optimizer-moment memory.
+
+The PyTorch trainer requires a `model.safetensors` file. Convert the public
+`pi05_libero` JAX checkpoint once before training. The conversion downloads via
+`gsutil`, so regular `gcloud auth login` credentials are sufficient (no ADC
+required). If gsutil is not yet authenticated run `gcloud auth login` on the host first.
+
+```bash
+CONVERT_CHECKPOINT_ARGS="--checkpoint_dir gs://openpi-assets/checkpoints/pi05_libero \
+    --config_name pi05_libero \
+    --output_path /checkpoints/pi05_libero_pytorch" \
+podman compose -f scripts/podman/train-compose.yml run --rm convert_checkpoint
+```
+
+Output lands at `${CHECKPOINT_BASE_DIR:-~/saves/openpi}/pi05_libero_pytorch/model.safetensors`
+on the host. Then launch LoRA training from the converted base:
+
+```bash
+WANDB_API_KEY=$(cat ~/.config/wandb/api.key) \
+TRAIN_SCRIPT=scripts/train_pytorch.py \
+OPENPI_DATA_HOME="$HOME/.cache/openpi" \
+TRAIN_ARGS="pi05_libero_panoptic_depth_compat \
+    --exp-name=pi05_libero_panoptic_depth_compat_lora \
+    --pytorch-weight-path=/checkpoints/pi05_libero_pytorch \
+    --lora.enabled=True \
+    --overwrite \
+    --num-train-steps=4000" \
+podman compose -f scripts/podman/train-compose.yml run --rm train
+```
+
+To tune a different subset of weights, override `--lora.components` and
+`--lora.target_modules`:
+
+```bash
+# Adapt vision + multi-modal projector, attention Q/K/V/O:
+--lora.components='["vision","projector"]' --lora.target_modules='["q_proj","k_proj","v_proj","o_proj"]'
+
+# Adapt vision attention + MLP (SigLIP fc1/fc2):
+--lora.components='["vision"]' --lora.target_modules='["q_proj","k_proj","v_proj","out_proj","fc1","fc2"]'
+
+# Adapt all components (vision + language + action expert):
+--lora.components='["vision","language","action"]'
+```
+
+Checkpoints are written to `./checkpoints/pi05_libero_panoptic_depth_compat/`.
+
 ### 4. Evaluate
 
 Serve the trained checkpoint and run the eval client with `--use-segmentation`

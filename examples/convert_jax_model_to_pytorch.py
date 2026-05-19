@@ -43,6 +43,7 @@ import openpi.models.gemma
 import openpi.models.model
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
+import openpi.shared.download as _download
 from openpi.training import utils
 import openpi.training.config as _config
 
@@ -397,9 +398,16 @@ def slice_initial_orbax_checkpoint(checkpoint_dir: str, restore_precision: str |
     """Load and process params by restoring via JAX model loader first.
     This respects dtype conversions that occur during model restore.
     """
+    # For gs:// paths, download to the local cache first.  Orbax's direct GCS reader
+    # requires a commit_success.txt marker and Application Default Credentials; the
+    # local-cache path bypasses both requirements (mirrors CheckpointWeightLoader).
+    params_path = f"{checkpoint_dir}/params"
+    if params_path.startswith("gs://"):
+        params_path = str(_download.maybe_download(params_path))
+
     # Use repository restore utility to load a pure dict of params (value suffix removed)
     params = openpi.models.model.restore_params(
-        f"{checkpoint_dir}/params/", restore_type=np.ndarray, dtype=restore_precision
+        params_path, restore_type=np.ndarray, dtype=restore_precision
     )
 
     return {"paligemma_params": traversals.flatten_mapping(params["PaliGemma"], sep="/"), "projection_params": params}

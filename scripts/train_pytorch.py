@@ -41,6 +41,7 @@ import tqdm
 import wandb
 
 import openpi.models.pi0_config
+import openpi.models_pytorch.lora as _lora
 import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
@@ -429,24 +430,43 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
+    # Load base weights before LoRA injection so safetensors keys match the plain nn.Linear model.
+    if config.pytorch_weight_path is not None:
+        logging.info(f"Loading weights from: {config.pytorch_weight_path}")
+        weight_path = config.pytorch_weight_path
+        # Accept either a directory (containing model.safetensors) or a direct .safetensors path.
+        if not weight_path.endswith(".safetensors"):
+            weight_path = os.path.join(weight_path, "model.safetensors")
+        if not os.path.exists(weight_path):
+            raise FileNotFoundError(
+                f"PyTorch checkpoint not found: {weight_path}\n"
+                "Convert the JAX checkpoint first:\n"
+                "  uv run examples/convert_jax_model_to_pytorch.py \\\n"
+                "      --checkpoint_dir gs://openpi-assets/checkpoints/pi05_libero \\\n"
+                "      --config_name pi05_libero \\\n"
+                f"      --output_path {config.pytorch_weight_path}"
+            )
+        safetensors.torch.load_model(model, weight_path)
+        logging.info(f"Loaded PyTorch weights from {weight_path}")
+
+    # Inject LoRA adapters and freeze base parameters so they consume no gradient/moment memory.
+    if config.lora.enabled:
+        _lora.apply_lora(model, config.lora)
+        _lora.freeze_non_lora_params(model)
+        if is_main:
+            n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            n_total = sum(p.numel() for p in model.parameters())
+            logging.info(f"LoRA: {n_train:,} trainable / {n_total:,} total ({100.0 * n_train / n_total:.3f}%)")
+
     if use_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True,  # Disable for memory efficiency
+            # With LoRA all base params have requires_grad=False; DDP skips them automatically.
+            find_unused_parameters=not config.lora.enabled,
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
-
-    # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
-        logging.info(f"Loading weights from: {config.pytorch_weight_path}")
-
-        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
-        )
-        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
 
     # Optimizer + learning rate schedule from config
     warmup_steps = config.lr_schedule.warmup_steps
@@ -454,9 +474,12 @@ def train_loop(config: _config.TrainConfig):
     decay_steps = config.lr_schedule.decay_steps
     end_lr = config.lr_schedule.decay_lr
 
+    # Only pass trainable params so AdamW allocates moments solely for adapters (or all params if not LoRA).
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
     # Create optimizer with config parameters
     optim = torch.optim.AdamW(
-        model.parameters(),
+        trainable_params,
         lr=peak_lr,
         betas=(config.optimizer.b1, config.optimizer.b2),
         eps=config.optimizer.eps,
@@ -543,14 +566,14 @@ def train_loop(config: _config.TrainConfig):
                 log_memory_usage(device, global_step, "after_backward")
 
             # Gradient clipping
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=config.optimizer.clip_gradient_norm)
 
             # Optimizer step
             optim.step()
             optim.zero_grad(set_to_none=True)
 
             # Clear gradients more aggressively
-            for param in model.parameters():
+            for param in trainable_params:
                 if param.grad is not None:
                     param.grad.detach_()
                     param.grad = None
