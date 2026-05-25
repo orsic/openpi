@@ -1,8 +1,11 @@
+import logging
 from typing import Literal
 
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
+
+logger = logging.getLogger("openpi")
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
@@ -76,11 +79,18 @@ class PaliGemmaWithExpertModel(nn.Module):
             "input_layernorm",
             "post_attention_layernorm",
             "model.norm",
+            # Note: SigLIP layer_norm1/layer_norm2/post_layernorm use nn.LayerNorm
+            # which requires input and weight dtype to match. Unlike GemmaRMSNorm
+            # (which casts internally), keeping these in fp32 causes a dtype error
+            # when activations are bf16.  Leave them in bf16 with the rest of SigLIP.
         ]
 
         for name, param in self.named_parameters():
             if any(selector in name for selector in params_to_keep_float32):
                 param.data = param.data.to(dtype=torch.float32)
+
+        fp32_suffixes = sorted({n.split(".")[-1] for n, p in self.named_parameters() if p.dtype == torch.float32})
+        logger.info(f"fp32 params (suffixes): {fp32_suffixes}")
 
     def embed_image(self, image: torch.Tensor):
         return self.paligemma.model.get_image_features(image)

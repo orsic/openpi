@@ -502,6 +502,15 @@ class TrainConfig:
     # LoRA fine-tuning config. When lora.enabled=True only the adapter parameters are trained.
     lora: LoraConfig = dataclasses.field(default_factory=LoraConfig)
 
+    # Selective full fine-tuning for PyTorch: parameter name prefixes (from model.named_parameters())
+    # that should remain trainable; all other parameters are frozen. Empty tuple means all parameters
+    # are trainable (default). Mutually exclusive with lora.enabled.
+    # To match JAX's freeze_filter=nnx.Not(PathRegex(".*PaliGemma.*img.*")):
+    #   pytorch_trainable_modules=("paligemma_with_expert.paligemma.model.vision_tower",)
+    # Note: vision_tower is a @property on PaliGemmaForConditionalGeneration; the storage path
+    # goes through .model, so named_parameters() uses .model.vision_tower, not .vision_tower.
+    pytorch_trainable_modules: tuple[str, ...] = ()
+
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
     ema_decay: float | None = 0.99

@@ -270,6 +270,9 @@ class EpisodeBatchSampler(torch.utils.data.Sampler):
     def __len__(self) -> int:
         return self._offsets[-1]
 
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = epoch
+
     def __iter__(self):
         ep_order = np.arange(len(self._counts))
         if self._shuffle:
@@ -617,6 +620,11 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def set_epoch(self, epoch: int) -> None:
+        sampler = self._data_loader.sampler
+        if hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(epoch)
+
     def __iter__(self):
         num_items = 0
         while True:
@@ -702,6 +710,10 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def set_epoch(self, epoch: int) -> None:
+        if hasattr(self._data_loader, "set_epoch"):
+            self._data_loader.set_epoch(epoch)
 
     def __iter__(self):
         for batch in self._data_loader:

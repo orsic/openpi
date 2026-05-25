@@ -147,8 +147,15 @@ def get_model_parameters(model):
     )
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
-    """Save a checkpoint with model state, optimizer state, and metadata."""
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, ema_state=None):
+    """Save a checkpoint with model state, optimizer state, and metadata.
+
+    When ema_state is provided:
+    - model.safetensors contains EMA weights (used by eval / load_pytorch).
+    - model_live.safetensors contains live training weights (used by resume).
+    - ema.pt stores the float32 EMA buffers for exact resume.
+    This matches JAX behaviour where the EMA params are what gets checkpointed.
+    """
     if not is_main:
         return
 
@@ -163,9 +170,23 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             shutil.rmtree(tmp_ckpt_dir)
         tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save model state using safetensors (handle shared tensors)
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+
+        if ema_state is not None:
+            # EMA weights → model.safetensors (for eval/inference, matches JAX checkpoint semantics)
+            live_sd = model_to_save.state_dict()
+            ema_sd = {
+                name: (ema_state[name].to(tensor.dtype).cpu() if name in ema_state else tensor.cpu())
+                for name, tensor in live_sd.items()
+            }
+            safetensors.torch.save_file(ema_sd, tmp_ckpt_dir / "model.safetensors")
+            # Live weights → model_live.safetensors (for resume)
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model_live.safetensors")
+            # Float32 EMA buffers → ema.pt (for exact resume)
+            torch.save({n: t.cpu() for n, t in ema_state.items()}, tmp_ckpt_dir / "ema.pt")
+        else:
+            # Save model state using safetensors (handle shared tensors)
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
 
         # Save optimizer state using PyTorch format
         torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
@@ -216,14 +237,21 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         log_memory_usage(device, latest_step, "before_loading_checkpoint")
 
     try:
-        # Load model state with error handling
+        # Load model state with error handling.
+        # Prefer model_live.safetensors (live weights) for resume so the optimizer
+        # continues from the un-averaged parameters. model.safetensors holds EMA
+        # weights and is what eval / inference uses.
         logging.info("Loading model state...")
+        live_path = ckpt_dir / "model_live.safetensors"
         safetensors_path = ckpt_dir / "model.safetensors"
 
-        if safetensors_path.exists():
-            model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+        model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+        if live_path.exists():
+            safetensors.torch.load_model(model_to_load, live_path, device=str(device))
+            logging.info("Loaded live model weights from model_live.safetensors (EMA is in model.safetensors)")
+        elif safetensors_path.exists():
             safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
-            logging.info("Loaded model state from safetensors format")
+            logging.info("Loaded model state from model.safetensors")
         else:
             raise FileNotFoundError(f"No model checkpoint found at {ckpt_dir}")
 
@@ -449,7 +477,7 @@ def train_loop(config: _config.TrainConfig):
         safetensors.torch.load_model(model, weight_path)
         logging.info(f"Loaded PyTorch weights from {weight_path}")
 
-    # Inject LoRA adapters and freeze base parameters so they consume no gradient/moment memory.
+    # Parameter selection: LoRA adapters, selective module freeze, or full fine-tuning.
     if config.lora.enabled:
         _lora.apply_lora(model, config.lora)
         _lora.freeze_non_lora_params(model)
@@ -457,13 +485,40 @@ def train_loop(config: _config.TrainConfig):
             n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
             n_total = sum(p.numel() for p in model.parameters())
             logging.info(f"LoRA: {n_train:,} trainable / {n_total:,} total ({100.0 * n_train / n_total:.3f}%)")
+    elif config.pytorch_trainable_modules:
+        # Freeze everything, then unfreeze only the selected module prefixes.
+        # Matches JAX's freeze_filter=nnx.Not(PathRegex(".*PaliGemma.*img.*")) when
+        # pytorch_trainable_modules=("paligemma_with_expert.paligemma.model.vision_tower",).
+        for param in model.parameters():
+            param.requires_grad_(False)
+        for name, param in model.named_parameters():
+            if any(name.startswith(pfx) for pfx in config.pytorch_trainable_modules):
+                param.requires_grad_(True)
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        if n_train == 0:
+            sample = [n for n, _ in zip(model.named_parameters(), range(5))]
+            sample_names = [n for n, _ in sample]
+            raise ValueError(
+                f"pytorch_trainable_modules {list(config.pytorch_trainable_modules)} matched no parameters.\n"
+                f"First parameter names: {sample_names}\n"
+                "Check the prefix against model.named_parameters()."
+            )
+        if is_main:
+            n_total = sum(p.numel() for p in model.parameters())
+            logging.info(
+                f"Selective fine-tuning ({list(config.pytorch_trainable_modules)}): "
+                f"{n_train:,} trainable / {n_total:,} total ({100.0 * n_train / n_total:.3f}%)"
+            )
 
     if use_ddp:
+        # find_unused_parameters is only needed when all params are trainable and some may not
+        # contribute to the loss in every step. With frozen params (LoRA or selective), DDP skips
+        # them automatically via requires_grad=False so this flag can be False.
+        find_unused = not config.lora.enabled and not config.pytorch_trainable_modules
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
-            # With LoRA all base params have requires_grad=False; DDP skips them automatically.
-            find_unused_parameters=not config.lora.enabled,
+            find_unused_parameters=find_unused,
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
@@ -486,11 +541,29 @@ def train_loop(config: _config.TrainConfig):
         weight_decay=config.optimizer.weight_decay,
     )
 
+    # EMA over trainable params only (matches JAX ema_decay=0.999 behaviour).
+    # Stored as float32 to avoid bf16 drift. None when ema_decay is not set.
+    ema_state: dict[str, torch.Tensor] | None = None
+    if config.ema_decay is not None:
+        _base = model.module if use_ddp else model
+        ema_state = {n: p.detach().float().clone() for n, p in _base.named_parameters() if p.requires_grad}
+
     # Load checkpoint if resuming
     global_step = 0
     if resuming:
         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
         logging.info(f"Resumed training from step {global_step}")
+        # Restore EMA buffers if they were saved alongside the checkpoint.
+        if ema_state is not None:
+            latest_step = max(
+                int(d.name) for d in config.checkpoint_dir.iterdir()
+                if d.is_dir() and d.name.isdigit() and not d.name.startswith("tmp_")
+            )
+            ema_path = config.checkpoint_dir / f"{latest_step}" / "ema.pt"
+            if ema_path.exists():
+                saved_ema = torch.load(ema_path, map_location="cpu", weights_only=True)
+                ema_state.update({n: t for n, t in saved_ema.items() if n in ema_state})
+                logging.info(f"Restored EMA state from {ema_path}")
 
     def lr_schedule(step: int):
         if step < warmup_steps:
@@ -519,7 +592,10 @@ def train_loop(config: _config.TrainConfig):
         logging.info(
             f"Optimizer: {type(config.optimizer).__name__}, weight_decay={config.optimizer.weight_decay}, clip_norm={config.optimizer.clip_gradient_norm}"
         )
-        logging.info("EMA is not supported for PyTorch training")
+        if config.ema_decay is not None:
+            logging.info(f"EMA enabled (decay={config.ema_decay})")
+        else:
+            logging.info("EMA disabled (config.ema_decay is None)")
         logging.info(f"Training precision: {model_cfg.dtype}")
 
     # Training loop - iterate until we reach num_train_steps
@@ -578,6 +654,15 @@ def train_loop(config: _config.TrainConfig):
                     param.grad.detach_()
                     param.grad = None
 
+            # EMA update: exponential moving average of trainable params.
+            if ema_state is not None:
+                decay = config.ema_decay
+                with torch.no_grad():
+                    _base = model.module if use_ddp else model
+                    for n, p in _base.named_parameters():
+                        if n in ema_state:
+                            ema_state[n].mul_(decay).add_(p.detach().float(), alpha=1.0 - decay)
+
             # Collect stats
             if is_main:
                 infos.append(
@@ -625,7 +710,7 @@ def train_loop(config: _config.TrainConfig):
 
             global_step += 1
             # Save checkpoint using the new mechanism
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            save_checkpoint(model, optim, global_step, config, is_main, data_config, ema_state=ema_state)
 
             # Update progress bar
             if pbar is not None:

@@ -2,6 +2,7 @@ from collections.abc import Sequence
 import logging
 
 import torch
+import torch.nn.functional as F  # noqa: N812
 
 from openpi.shared import image_tools
 
@@ -17,6 +18,17 @@ IMAGE_KEYS = (
 IMAGE_RESOLUTION = (224, 224)
 
 
+def _build_affine_grid(
+    batch_size: int,
+    height: int,
+    width: int,
+    theta: torch.Tensor,  # [B, 2, 3]
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a normalised sampling grid from per-sample affine matrices [B, 2, 3]."""
+    return F.affine_grid(theta, (batch_size, 3, height, width), align_corners=False)
+
+
 def preprocess_observation_pytorch(
     observation,
     *,
@@ -24,9 +36,11 @@ def preprocess_observation_pytorch(
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
 ):
-    """Torch.compile-compatible version of preprocess_observation_pytorch with simplified type annotations.
+    """Preprocess observations for PyTorch training/inference.
 
-    This function avoids complex type annotations that can cause torch.compile issues.
+    Augmentations are applied independently per sample in the batch (matching
+    JAX's jax.vmap behaviour) so each image in a batch sees a different random
+    crop, rotation, and colour jitter.
     """
     if not set(image_keys).issubset(observation.images):
         raise ValueError(f"images dict missing keys: expected {image_keys}, got {list(observation.images)}")
@@ -37,113 +51,86 @@ def preprocess_observation_pytorch(
     for key in image_keys:
         image = observation.images[key]
 
-        # TODO: This is a hack to handle both [B, C, H, W] and [B, H, W, C] formats
         # Handle both [B, C, H, W] and [B, H, W, C] formats
-        is_channels_first = image.shape[1] == 3  # Check if channels are in dimension 1
-
+        is_channels_first = image.shape[1] == 3
         if is_channels_first:
-            # Convert [B, C, H, W] to [B, H, W, C] for processing
-            image = image.permute(0, 2, 3, 1)
+            image = image.permute(0, 2, 3, 1)  # [B, C, H, W] → [B, H, W, C]
 
         if image.shape[1:3] != image_resolution:
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
             image = image_tools.resize_with_pad_torch(image, *image_resolution)
 
         if train:
-            # Convert from [-1, 1] to [0, 1] for PyTorch augmentations
+            B = image.shape[0]
+            height, width = image.shape[1], image.shape[2]
+            device = image.device
+
+            # [0, 1] range for augmentation
             image = image / 2.0 + 0.5
 
-            # Apply PyTorch-based augmentations
             if "wrist" not in key:
-                # Geometric augmentations for non-wrist cameras
-                height, width = image.shape[1:3]
+                # ── Per-sample crop + rotation via a single affine_grid call ──────
+                # Crop: scale factor 1/0.95 (we crop 95% then resize back, i.e. the
+                # affine scale is 1/0.95 ≈ 1.0526 in normalised coords, which corresponds
+                # to a tighter crop).  Per-sample random offset in [-delta, delta].
+                crop_scale = 1.0 / 0.95  # how much of the image is kept
+                # Fractional offset range: (1 - 0.95) / 2 = 0.025 of the image size.
+                # In normalised [-1, 1] coords, the max shift is (1 - crop_scale⁻¹).
+                max_shift = 1.0 - 1.0 / crop_scale  # = 0.05
+                shift_x = (torch.rand(B, device=device) * 2 - 1) * max_shift  # [B]
+                shift_y = (torch.rand(B, device=device) * 2 - 1) * max_shift  # [B]
 
-                # Random crop and resize
-                crop_height = int(height * 0.95)
-                crop_width = int(width * 0.95)
+                # Rotation: per-sample angle in [-5, 5] degrees
+                angle_deg = (torch.rand(B, device=device) * 10 - 5)  # [B]
+                angle_rad = angle_deg * (torch.pi / 180.0)
+                cos_a = torch.cos(angle_rad)  # [B]
+                sin_a = torch.sin(angle_rad)  # [B]
 
-                # Random crop
-                max_h = height - crop_height
-                max_w = width - crop_width
-                if max_h > 0 and max_w > 0:
-                    # Use tensor operations instead of .item() for torch.compile compatibility
-                    start_h = torch.randint(0, max_h + 1, (1,), device=image.device)
-                    start_w = torch.randint(0, max_w + 1, (1,), device=image.device)
-                    image = image[:, start_h : start_h + crop_height, start_w : start_w + crop_width, :]
+                # Build per-sample 2×3 affine matrix:
+                # [cos_a*s  -sin_a*s  tx]
+                # [sin_a*s   cos_a*s  ty]
+                # where s = 1/crop_scale (zoom out ≡ crop in source space)
+                s = 1.0 / crop_scale
+                theta = torch.stack([
+                    torch.stack([cos_a * s, -sin_a * s, shift_x], dim=1),
+                    torch.stack([sin_a * s,  cos_a * s, shift_y], dim=1),
+                ], dim=1)  # [B, 2, 3]
 
-                # Resize back to original size
-                image = torch.nn.functional.interpolate(
-                    image.permute(0, 3, 1, 2),  # [b, h, w, c] -> [b, c, h, w]
-                    size=(height, width),
+                # Apply combined crop + rotation in one grid_sample
+                grid = F.affine_grid(theta, (B, 3, height, width), align_corners=False)
+                image = F.grid_sample(
+                    image.permute(0, 3, 1, 2),  # [B, H, W, C] → [B, C, H, W]
+                    grid,
                     mode="bilinear",
+                    padding_mode="zeros",
                     align_corners=False,
-                ).permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
+                ).permute(0, 2, 3, 1)  # [B, C, H, W] → [B, H, W, C]
 
-                # Random rotation (small angles)
-                # Use tensor operations instead of .item() for torch.compile compatibility
-                angle = torch.rand(1, device=image.device) * 10 - 5  # Random angle between -5 and 5 degrees
-                if torch.abs(angle) > 0.1:  # Only rotate if angle is significant
-                    # Convert to radians
-                    angle_rad = angle * torch.pi / 180.0
+            # ── Per-sample colour jitter ──────────────────────────────────────
+            # All factor tensors are [B, 1, 1, 1] so they broadcast over H, W, C.
 
-                    # Create rotation matrix
-                    cos_a = torch.cos(angle_rad)
-                    sin_a = torch.sin(angle_rad)
-
-                    # Apply rotation using grid_sample
-                    grid_x = torch.linspace(-1, 1, width, device=image.device)
-                    grid_y = torch.linspace(-1, 1, height, device=image.device)
-
-                    # Create meshgrid
-                    grid_y, grid_x = torch.meshgrid(grid_y, grid_x, indexing="ij")
-
-                    # Expand to batch dimension
-                    grid_x = grid_x.unsqueeze(0).expand(image.shape[0], -1, -1)
-                    grid_y = grid_y.unsqueeze(0).expand(image.shape[0], -1, -1)
-
-                    # Apply rotation transformation
-                    grid_x_rot = grid_x * cos_a - grid_y * sin_a
-                    grid_y_rot = grid_x * sin_a + grid_y * cos_a
-
-                    # Stack and reshape for grid_sample
-                    grid = torch.stack([grid_x_rot, grid_y_rot], dim=-1)
-
-                    image = torch.nn.functional.grid_sample(
-                        image.permute(0, 3, 1, 2),  # [b, h, w, c] -> [b, c, h, w]
-                        grid,
-                        mode="bilinear",
-                        padding_mode="zeros",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
-
-            # Color augmentations for all cameras
-            # Random brightness
-            # Use tensor operations instead of .item() for torch.compile compatibility
-            brightness_factor = 0.7 + torch.rand(1, device=image.device) * 0.6  # Random factor between 0.7 and 1.3
+            # Brightness: factor in [0.7, 1.3]
+            brightness_factor = 0.7 + torch.rand(B, 1, 1, 1, device=device) * 0.6
             image = image * brightness_factor
 
-            # Random contrast
-            # Use tensor operations instead of .item() for torch.compile compatibility
-            contrast_factor = 0.6 + torch.rand(1, device=image.device) * 0.8  # Random factor between 0.6 and 1.4
+            # Contrast: factor in [0.6, 1.4]
+            contrast_factor = 0.6 + torch.rand(B, 1, 1, 1, device=device) * 0.8
             mean = image.mean(dim=[1, 2, 3], keepdim=True)
             image = (image - mean) * contrast_factor + mean
 
-            # Random saturation (convert to HSV, modify S, convert back)
-            # For simplicity, we'll just apply a random scaling to the color channels
-            # Use tensor operations instead of .item() for torch.compile compatibility
-            saturation_factor = 0.5 + torch.rand(1, device=image.device) * 1.0  # Random factor between 0.5 and 1.5
+            # Saturation: factor in [0.5, 1.5]
+            saturation_factor = 0.5 + torch.rand(B, 1, 1, 1, device=device) * 1.0
             gray = image.mean(dim=-1, keepdim=True)
             image = gray + (image - gray) * saturation_factor
 
-            # Clamp values to [0, 1]
-            image = torch.clamp(image, 0, 1)
+            image = torch.clamp(image, 0.0, 1.0)
 
             # Back to [-1, 1]
             image = image * 2.0 - 1.0
 
-        # Convert back to [B, C, H, W] format if it was originally channels-first
+        # Convert back to [B, C, H, W] if it was originally channels-first
         if is_channels_first:
-            image = image.permute(0, 3, 1, 2)  # [B, H, W, C] -> [B, C, H, W]
+            image = image.permute(0, 3, 1, 2)
 
         out_images[key] = image
 
@@ -151,16 +138,14 @@ def preprocess_observation_pytorch(
     out_masks = {}
     for key in out_images:
         if key not in observation.image_masks:
-            # do not mask by default
             out_masks[key] = torch.ones(batch_shape, dtype=torch.bool, device=observation.state.device)
         else:
             out_masks[key] = observation.image_masks[key]
 
-    # Create a simple object with the required attributes instead of using the complex Observation class
     class SimpleProcessedObservation:
         def __init__(self, **kwargs):
-            for key, value in kwargs.items():
-                setattr(self, key, value)
+            for k, v in kwargs.items():
+                setattr(self, k, v)
 
     return SimpleProcessedObservation(
         images=out_images,
