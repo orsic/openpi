@@ -627,8 +627,13 @@ class TorchDataLoader:
 
     def __iter__(self):
         num_items = 0
+        epoch = 0
         while True:
+            # Advance the sampler epoch before creating a new iterator so
+            # DistributedSampler (DDP) and EpisodeBatchSampler both reshuffle.
+            self.set_epoch(epoch)
             data_iter = iter(self._data_loader)
+            epoch += 1
             while True:
                 if self._num_batches is not None and num_items >= self._num_batches:
                     return

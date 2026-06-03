@@ -173,15 +173,24 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
 
         if ema_state is not None:
-            # EMA weights → model.safetensors (for eval/inference, matches JAX checkpoint semantics)
-            live_sd = model_to_save.state_dict()
-            ema_sd = {
-                name: (ema_state[name].to(tensor.dtype).cpu() if name in ema_state else tensor.cpu())
-                for name, tensor in live_sd.items()
-            }
-            safetensors.torch.save_file(ema_sd, tmp_ckpt_dir / "model.safetensors")
             # Live weights → model_live.safetensors (for resume)
             safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model_live.safetensors")
+
+            # EMA weights → model.safetensors (for eval/inference, matches JAX checkpoint semantics).
+            # Swap EMA values into the model in-place, save with save_model (which handles
+            # PaliGemma's tied embed_tokens/lm_head weights via safetensors metadata), then restore.
+            live_data: dict[str, torch.Tensor] = {}
+            with torch.no_grad():
+                for n, p in model_to_save.named_parameters():
+                    if n in ema_state:
+                        live_data[n] = p.data
+                        p.data = ema_state[n].to(dtype=p.dtype, device=p.device)
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+            with torch.no_grad():
+                for n, p in model_to_save.named_parameters():
+                    if n in live_data:
+                        p.data = live_data[n]
+
             # Float32 EMA buffers → ema.pt (for exact resume)
             torch.save({n: t.cpu() for n, t in ema_state.items()}, tmp_ckpt_dir / "ema.pt")
         else:
@@ -570,8 +579,8 @@ def train_loop(config: _config.TrainConfig):
             # Match JAX behavior: start from peak_lr / (warmup_steps + 1)
             init_lr = peak_lr / (warmup_steps + 1)
             return init_lr + (peak_lr - init_lr) * step / warmup_steps
-        # cosine decay
-        progress = min(1.0, (step - warmup_steps) / max(1, decay_steps - warmup_steps))
+        # cosine decay — match optax.warmup_cosine_decay_schedule: progress = step / decay_steps
+        progress = min(1.0, step / max(1, decay_steps))
         cos = 0.5 * (1 + np.cos(np.pi * progress))
         return end_lr + (peak_lr - end_lr) * cos
 
@@ -606,10 +615,6 @@ def train_loop(config: _config.TrainConfig):
     )
 
     while global_step < config.num_train_steps:
-        # Set epoch for distributed training
-        if use_ddp and hasattr(loader, "set_epoch"):
-            loader.set_epoch(global_step // len(loader))
-
         for observation, actions in loader:
             # Check if we've reached the target number of steps
             if global_step >= config.num_train_steps:

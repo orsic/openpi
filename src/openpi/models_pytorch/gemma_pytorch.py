@@ -5,6 +5,48 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
 
+
+class Fp32LayerNorm(nn.LayerNorm):
+    """LayerNorm that upcasts to fp32 for the norm computation and casts output back.
+
+    JAX keeps all norm statistics in fp32 regardless of the surrounding dtype.
+    nn.LayerNorm requires input and weight to share dtype, so we can't simply
+    keep the weights in fp32 without this wrapper.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        out = F.layer_norm(
+            x.float(),
+            self.normalized_shape,
+            self.weight.float() if self.weight is not None else None,
+            self.bias.float() if self.bias is not None else None,
+            self.eps,
+        )
+        return out.to(orig_dtype)
+
+
+def _swap_vision_layernorms_to_fp32(vision_tower: nn.Module) -> None:
+    """Replace every plain nn.LayerNorm in the vision tower with Fp32LayerNorm.
+
+    Must be called AFTER the global bf16 cast so the norms being replaced are
+    already in bf16; the swap keeps their weights in fp32.
+    Uses `type(child) is nn.LayerNorm` (not isinstance) to avoid re-wrapping.
+    """
+    for parent in vision_tower.modules():
+        for child_name, child in list(parent.named_children()):
+            if type(child) is nn.LayerNorm:
+                new_ln = Fp32LayerNorm(
+                    child.normalized_shape,
+                    eps=child.eps,
+                    elementwise_affine=child.elementwise_affine,
+                )
+                if child.elementwise_affine and child.weight is not None:
+                    new_ln = new_ln.to(device=child.weight.device)
+                    new_ln.weight.data = child.weight.data.to(torch.float32)
+                    new_ln.bias.data = child.bias.data.to(torch.float32)
+                setattr(parent, child_name, new_ln)
+
 logger = logging.getLogger("openpi")
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
@@ -79,15 +121,19 @@ class PaliGemmaWithExpertModel(nn.Module):
             "input_layernorm",
             "post_attention_layernorm",
             "model.norm",
-            # Note: SigLIP layer_norm1/layer_norm2/post_layernorm use nn.LayerNorm
-            # which requires input and weight dtype to match. Unlike GemmaRMSNorm
-            # (which casts internally), keeping these in fp32 causes a dtype error
-            # when activations are bf16.  Leave them in bf16 with the rest of SigLIP.
+            # SigLIP layer_norm1/layer_norm2/post_layernorm are handled separately below
+            # via _swap_vision_layernorms_to_fp32 (Fp32LayerNorm wrapper), since plain
+            # nn.LayerNorm requires input/weight dtype to match (unlike GemmaRMSNorm).
         ]
 
         for name, param in self.named_parameters():
             if any(selector in name for selector in params_to_keep_float32):
                 param.data = param.data.to(dtype=torch.float32)
+
+        # Swap SigLIP LayerNorms to fp32-compute wrappers — JAX keeps all norm stats in fp32.
+        # Plain nn.LayerNorm requires matching input/weight dtype, so we can't simply re-cast
+        # weights; the wrapper promotes activations to fp32 for the norm op then casts back.
+        _swap_vision_layernorms_to_fp32(self.paligemma.model.vision_tower)
 
         fp32_suffixes = sorted({n.split(".")[-1] for n, p in self.named_parameters() if p.dtype == torch.float32})
         logger.info(f"fp32 params (suffixes): {fp32_suffixes}")

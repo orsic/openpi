@@ -113,17 +113,17 @@ def preprocess_observation_pytorch(
             brightness_factor = 0.7 + torch.rand(B, 1, 1, 1, device=device) * 0.6
             image = image * brightness_factor
 
-            # Contrast: factor in [0.6, 1.4]
+            # Contrast: factor in [0.6, 1.4] — match augmax luminance-weighted mean
             contrast_factor = 0.6 + torch.rand(B, 1, 1, 1, device=device) * 0.8
-            mean = image.mean(dim=[1, 2, 3], keepdim=True)
-            image = (image - mean) * contrast_factor + mean
+            lum_weights = torch.tensor([0.2989, 0.587, 0.114], device=device, dtype=image.dtype)
+            mean_hw = image.mean(dim=[1, 2])  # [B, C]
+            lum_mean = (mean_hw * lum_weights).sum(dim=-1).reshape(B, 1, 1, 1)
+            image = (image - lum_mean) * contrast_factor + lum_mean
 
-            # Saturation: factor in [0.5, 1.5]
+            # Saturation: factor in [0.5, 1.5] — match augmax luminance-weighted gray
             saturation_factor = 0.5 + torch.rand(B, 1, 1, 1, device=device) * 1.0
-            gray = image.mean(dim=-1, keepdim=True)
+            gray = (0.2989 * image[..., 0:1] + 0.587 * image[..., 1:2] + 0.114 * image[..., 2:3])
             image = gray + (image - gray) * saturation_factor
-
-            image = torch.clamp(image, 0.0, 1.0)
 
             # Back to [-1, 1]
             image = image * 2.0 - 1.0

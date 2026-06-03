@@ -267,7 +267,40 @@ class BaseModelConfig(abc.ABC):
             from openpi.models_pytorch import lora as _lora
             _lora.apply_lora(model, lora_cfg)
 
-        safetensors.torch.load_model(model, weight_path)
+        # load_file + manual load to handle tied-weight key mismatches across HF versions.
+        # model.state_dict() may EXCLUDE tied-weight aliases (e.g. lm_head.weight or
+        # embed_tokens.weight depending on HF version), but load_state_dict(strict=True)
+        # checks ALL registered parameters.  Two cases:
+        #   (a) Checkpoint has embed_tokens.weight but model expects only lm_head.weight → drop.
+        #   (b) Checkpoint has lm_head.weight but model expects embed_tokens.weight → remap.
+        ckpt = safetensors.torch.load_file(weight_path)
+
+        # named_parameters(remove_duplicate=False) gives ALL registered parameter names
+        # including tied-weight duplicates.  load_state_dict(strict=True) requires them all.
+        all_params_full = dict(model.named_parameters(remove_duplicate=False))
+        all_param_keys = set(all_params_full)
+        all_param_keys |= {n for n, _ in model.named_buffers(recurse=True)}
+
+        extra_ckpt = {k: v for k, v in ckpt.items() if k not in all_param_keys}
+        filtered_ckpt = {k: v for k, v in ckpt.items() if k in all_param_keys}
+
+        if extra_ckpt:
+            logger.warning(f"Dropping unexpected checkpoint key(s): {list(extra_ckpt)}")
+
+        # Fill missing tied-weight aliases: checkpoint may store lm_head.weight but
+        # load_state_dict also needs embed_tokens.weight (same tensor, different module path).
+        missing_keys = all_param_keys - set(filtered_ckpt)
+        for mk in sorted(missing_keys):
+            if "embed_tokens.weight" not in mk:
+                continue
+            target_shape = all_params_full[mk].shape
+            for fk, fv in filtered_ckpt.items():
+                if "lm_head.weight" in fk and fv.shape == target_shape:
+                    filtered_ckpt[mk] = fv
+                    logger.info(f"Tied-weight alias: {fk!r} → {mk!r}")
+                    break
+
+        model.load_state_dict(filtered_ckpt, strict=True)
         return model
 
     @abc.abstractmethod
