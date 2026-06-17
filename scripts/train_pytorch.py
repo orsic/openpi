@@ -570,7 +570,7 @@ def train_loop(config: _config.TrainConfig):
             )
             ema_path = config.checkpoint_dir / f"{latest_step}" / "ema.pt"
             if ema_path.exists():
-                saved_ema = torch.load(ema_path, map_location="cpu", weights_only=True)
+                saved_ema = torch.load(ema_path, map_location=device, weights_only=True)
                 ema_state.update({n: t for n, t in saved_ema.items() if n in ema_state})
                 logging.info(f"Restored EMA state from {ema_path}")
 

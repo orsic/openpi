@@ -796,7 +796,12 @@ _CONFIGS = [
             extra_delta_transform=False,
         ),
         # Freeze everything except the SigLIP vision encoder (PaliGemma.img).
+        # JAX: .*PaliGemma.*img.* covers vision_tower + multi_modal_projector.
         freeze_filter=nnx.Not(nnx_utils.PathRegex(".*PaliGemma.*img.*")),
+        pytorch_trainable_modules=(
+            "paligemma_with_expert.paligemma.model.vision_tower",
+            "paligemma_with_expert.paligemma.model.multi_modal_projector",
+        ),
         batch_size=256,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=1_000,
@@ -818,7 +823,12 @@ _CONFIGS = [
             extra_delta_transform=False,
         ),
         # Freeze everything except the SigLIP vision encoder (PaliGemma.img).
+        # JAX: .*PaliGemma.*img.* covers vision_tower + multi_modal_projector.
         freeze_filter=nnx.Not(nnx_utils.PathRegex(".*PaliGemma.*img.*")),
+        pytorch_trainable_modules=(
+            "paligemma_with_expert.paligemma.model.vision_tower",
+            "paligemma_with_expert.paligemma.model.multi_modal_projector",
+        ),
         batch_size=256,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=1_000,
@@ -843,7 +853,12 @@ _CONFIGS = [
             panoptic_depth_compat=True,
             extra_delta_transform=False,
         ),
+        # JAX: .*PaliGemma.*img.* covers vision_tower + multi_modal_projector.
         freeze_filter=nnx.Not(nnx_utils.PathRegex(".*PaliGemma.*img.*")),
+        pytorch_trainable_modules=(
+            "paligemma_with_expert.paligemma.model.vision_tower",
+            "paligemma_with_expert.paligemma.model.multi_modal_projector",
+        ),
         batch_size=256,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=1_000,
